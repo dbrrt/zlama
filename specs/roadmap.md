@@ -1,7 +1,8 @@
 # Roadmap: Mistral Models and Optimisation Waves
 
-**Date**: 2026-12-22. **Status**: proposal. Each wave becomes its own Spec Kit feature, unless it is
-marked as part of feature 001. Speed limits below are calculated, not measured (see "Numbers").
+**Date**: 2026-12-22. **Status**: waves 1 to 5 are mostly built; waves 7 to 11 are a proposal. Each wave
+becomes its own Spec Kit feature, unless it is marked otherwise. Speed limits below are calculated, not
+measured (see "Numbers").
 
 ## Target models
 
@@ -11,13 +12,102 @@ marked as part of feature 001. Speed limits below are calculated, not measured (
 | Devstral Small 2 24B | Dec 2025 | Yes, slowly | Same layer design as Ministral 3; check it once 14B works |
 | Shieldstral 1.0 3B | Jul 2026 | Yes | Built on Ministral 3 3B; its text part is expected to work |
 | Mistral Small 4 119B | Mar 2026 | No: 32 GB even at about 1 bit per weight | Not planned |
-| Mistral 5 Nano 95B (NemoChonk, preview) | Dec 2026 | No: 53 GB in its native MXFP4, with 62 GB of memory in total | Wave 6, needs a decision |
+| Mistral 5 Nano 95B (NemoChonk, preview) | Dec 2026 | Only at about 2 bits per weight (29 GB); 53 GB in its native MXFP4 is too much | Not planned for now, see "Later" |
 | Mistral Large 4 1T | Sep 2026 | No | Not planned |
 
 Ministral 3 is the newest Mistral family that runs well here. Its Q4_K_M files use only F32, Q4_K and
 Q6_K, the formats zlama already reads, so every kernel written for Qwen3 serves it too.
 
-## Waves
+## Where things stand
+
+| Wave | Built | Still open |
+|------|-------|------------|
+| 1, correct output (001) | Yes | The CPU reference data for Qwen3 4B is in an old format that `verify` cannot load, so agreement on the CPU is unproven. `tasks.md` still shows finished work as open |
+| 2, Ministral 3 (002) | Yes | Q4_K_M is verified on Metal only. No reference data for the CPU or for the long prompt |
+| 3, fast products (001) | Yes | Faster than llama.cpp in every test, but measured on a busy machine |
+| 4, Q5_K and Q8_0 (003) | Yes | Q5_K_M passes `verify`. Q8_0 does not, and the cause is unknown |
+| 5, speculative decoding (004) | Yes, with a draft model and from repeats | No spec of its own, and no comparison with the speculative decoding of llama.cpp |
+| 5, compact cache (005) | No | Now wave 10 |
+| MLX on the Mac (006) | Yes, verified for both Q4_K_M models | The speed target |
+
+## Next waves
+
+| Wave | What you get | Size | Needs |
+|------|--------------|------|-------|
+| 7. Prove it | Results on the CPU that are known to be right | Small | An idle machine for the benchmarks |
+| 8. Server (009) | zlama in place of `llama-server` for chat apps | Medium | Wave 7 for the model that is served |
+| 9. Sampling (010) | Varied answers: temperature, top-k, top-p, seed | Small | Wave 8, to be useful |
+| 10. Compact cache (005) | Faster long conversations, half the cache memory | Medium | Wave 7, long prompt |
+| 11. Larger models (011) | Ministral 3 8B and 14B verified, Devstral Small 2 24B | Small, unless Devstral differs | Wave 7 |
+
+Wave 7 comes first because of principle II of the constitution. Waves 8 and 10 change different files and can
+run at the same time.
+
+### Wave 7: prove it (features 001, 002 and 003)
+
+No new features.
+
+1. Regenerate the CPU reference data for Qwen3 4B Q4_K_M, and pass `verify` with and without `--scalar`.
+2. The same for Ministral 3 3B Q4_K_M, and the prompt of more than 16,384 tokens (002, T008 to T010).
+3. Explain the Q8_0 mismatches (003, T010): compare the values after each layer with the reference.
+4. Run the tests that need no model on GitHub for every push. There is no such check today. The machines
+   there may lack AVX-VNNI, which also tests the path without it.
+5. Bring `tasks.md` of feature 001 up to date with what is built.
+6. On an idle machine, repeat the benchmarks and set the open targets (001 T044, 003 T005, 006 T010).
+
+*Done when*: `verify` passes on the CPU for every format the README names, or the README says which one does not.
+
+### Wave 8: server (new feature 009)
+
+`zlama serve -m <file>` answers `POST /v1/chat/completions`, `GET /v1/models` and `GET /health`.
+
+- **In**: whole and streamed answers, conversations of several turns, `max_tokens`, `stop`, token counts
+- **Prompt reuse**: a new turn processes only the tokens that differ from the cached ones. Without this, every
+  turn would process the whole conversation again. On the CPU this cannot change the output, because the scores do
+  not depend on how tokens are divided into batches
+- **One request at a time**: the others wait. `/health` still answers
+- **Safe by default**: listens on 127.0.0.1 only. `--host` opens it to the network, without a password
+- **Out**: tool calls, images, several answers at once, HTTPS. A request that needs one of these gets a clear
+  error. `temperature` is ignored until wave 9, and the documentation says so
+- **Principles**: only the standard library (V). Requests are read and checked before generation starts, which
+  then allocates nothing (IV)
+
+Order: conversations in `src/chat.zig`, then prompt reuse in `src/speculative.zig`, then the engine setup shared
+with `generate`, then HTTP in `src/cli/serve.zig`.
+
+*Done when*: a standard OpenAI client works against it in both modes, answers equal those of `zlama generate`, a
+client that leaves stops a streamed answer, and a second turn processes only its new tokens.
+
+### Wave 9: sampling (new feature 010)
+
+Temperature, top-k, top-p, min-p and a seed, for `generate` and `serve`. The best token stays the default. Proposals
+still work: a token is drawn from the large model's scores and compared with the proposed one, so the
+probabilities do not change. Fewer proposals will match, so measure whether they still pay off.
+
+*Done when*: the same seed gives the same text on the CPU, with and without proposals, and the frequencies of
+drawn tokens match the calculated probabilities.
+
+### Wave 10: compact key/value cache (feature 005)
+
+As described under wave 5. It matters more once a server keeps long conversations. On the CPU first.
+
+*Done when*: `verify` passes against llama.cpp with the same cache format, and generation at 32,768 tokens is
+measurably faster than with F16. The estimate is 11 to 15 tokens/s for the 3B.
+
+### Wave 11: larger models (new feature 011)
+
+Reference data and `verify` for Ministral 3 8B and 14B, which only add a separate output matrix. Then try Devstral
+Small 2 24B: at about 14 GB in Q4_K_M, reading it once per token limits generation to about 4 tokens/s before
+proposals, so test it with the 3B as the draft model if the vocabularies match.
+
+### Later
+
+- **Mistral 5 Nano**: measured in llama.cpp b13598 with a 2-bit file, it writes 5.8 tokens/s on this CPU and 8.6 with
+  part of it on the GPU. In zlama it is close to a second engine (see wave 6), for a model that is still a preview.
+- **NVIDIA GPU**: useful here only as the proposer for a larger model on the CPU, because of its 4 GB.
+- **Tool calls, and several requests at once**: after wave 8, if an app needs them.
+
+## Earlier waves
 
 ### Wave 1: correct output (feature 001, T011 to T030)
 
@@ -73,7 +163,7 @@ Once wave 3 is done, memory bandwidth limits generation, and faster kernels stop
   raise the limit at that length from about 11 to 15 tokens/s. This changes results slightly, so
   compare it with llama.cpp using the same cache format.
 
-### Wave 6: decisions for later
+### Wave 6: decisions for later (replaced by "Later" above)
 
 - **Mistral 5 Nano (NemoChonk)**: only 6.7B of its 95B parameters are active per token, which suits a
   CPU. However, it needs a machine with more memory, a newer llama.cpp pin (v1.2.0 lacks it), MXFP4,
