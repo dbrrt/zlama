@@ -9,6 +9,7 @@ const std = @import("std");
 pub const c = @import("mlx_c");
 const convert = @import("convert.zig");
 const Diagnostic = @import("../Diagnostic.zig");
+const q6k = @import("q6k.zig");
 const decodeRow = @import("../kernels/kernels.zig").decodeRow;
 const attentionTemperature = @import("../forward.zig").attentionTemperature;
 const model_file = @import("../model.zig");
@@ -59,7 +60,7 @@ const Graph = struct {
     stream: c.mlx_stream,
     failed: bool = false,
     /// Results of the current layer. MLX keeps what the graph still needs after `release`.
-    temporary: [64]Array = undefined,
+    temporary: [128]Array = undefined,
     count: usize = 0,
 
     /// Calls an MLX function whose first parameter is the result and whose last one is the stream.
@@ -112,11 +113,23 @@ const Graph = struct {
     }
 
     fn multiply(g: *Graph, x: Array, w: Weights) Array {
-        const bits = w.bits orelse return g.op(c.mlx_matmul, .{ x, w.values });
-        return g.op(c.mlx_quantized_matmul, .{
-            x,                   w.values,   w.scales, w.biases, true,
-            some(convert.group), some(bits), "affine",
-        });
+        return switch (w) {
+            .plain => |values| g.op(c.mlx_matmul, .{ x, values }),
+            .affine => |a| g.op(c.mlx_quantized_matmul, .{
+                x,                   a.values,     a.scales, a.biases, true,
+                some(convert.group), some(a.bits), "affine",
+            }),
+            .q6_k => |packed_form| g.multiplyQ6K(x, packed_form.kernels, packed_form.arrays),
+        };
+    }
+
+    fn multiplyQ6K(g: *Graph, x: Array, kernels: *const q6k.Kernels, w: q6k.Arrays) Array {
+        if (g.failed) return no_array;
+        const n = c.mlx_array_dim(x, 1);
+        const dtype = c.mlx_array_dtype(x);
+        if (n <= q6k.max_direct) return g.own(kernels.multiply(x, n, w, dtype, g.stream));
+        const plain = g.own(kernels.plain(w, dtype, g.stream));
+        return g.op(c.mlx_matmul, .{ x, g.op(c.mlx_transpose, .{plain}) });
     }
 
     fn some(value: c_int) c.mlx_optional_int {
@@ -124,13 +137,22 @@ const Graph = struct {
     }
 };
 
-/// A matrix in MLX's memory. Without `bits`, `values` holds plain numbers, already transposed.
-const Weights = struct {
-    values: Array,
-    scales: Array = no_array,
-    biases: Array = no_array,
-    bits: ?u8 = null,
+/// A matrix in MLX's memory.
+const Weights = union(enum) {
+    /// Plain numbers, already transposed.
+    plain: Array,
+    /// See `convert.zig`.
+    affine: struct { values: Array, scales: Array, biases: Array, bits: u8 },
+    q6_k: struct { kernels: *const q6k.Kernels, arrays: q6k.Arrays },
 };
+
+const Form = std.meta.Tag(Weights);
+
+fn formOf(m: model_file.Matrix, on_gpu: bool) Form {
+    if (convert.bitsFor(m.format) != null) return .affine;
+    // The kernels need Metal.
+    return if (m.format == .q6_k and on_gpu) .q6_k else .plain;
+}
 
 /// The fields of `model.Layer` with their contents in MLX's memory.
 const Layer = struct {
@@ -152,6 +174,8 @@ pub const Engine = struct {
     model: *const Model,
     precision: Precision,
     on_gpu: bool,
+    /// Only on the GPU, for models that use Q6_K. In the arena, because matrices refer to it.
+    q6k_kernels: ?*q6k.Kernels = null,
     /// How much memory the GPU can use without slowing down, or null if MLX does not say.
     memory_limit: ?u64,
     stream: c.mlx_stream,
@@ -172,7 +196,7 @@ pub const Engine = struct {
         var on_gpu = false;
         if (c.mlx_metal_is_available(&on_gpu) != 0) return failure(diag);
         const memory_limit = if (on_gpu) try gpuMemory(diag) else null;
-        try checkMemory(memory_limit, weightBytes(model, precision), "the weights need", "", diag);
+        try checkMemory(memory_limit, weightBytes(model, precision, on_gpu), "the weights need", "", diag);
 
         var e: Engine = .{
             .model = model,
@@ -183,6 +207,11 @@ pub const Engine = struct {
             .arena = .init(gpa),
         };
         errdefer e.deinit();
+        if (on_gpu) {
+            const kernels = try e.arena.allocator().create(q6k.Kernels);
+            kernels.* = q6k.Kernels.init() orelse return failure(diag);
+            e.q6k_kernels = kernels;
+        }
         var loader: Loader = try .init(gpa, &e, diag);
         defer loader.deinit(gpa);
         e.layers = try e.arena.allocator().alloc(Layer, model.layers.len);
@@ -212,14 +241,14 @@ pub const Engine = struct {
     }
 
     /// The memory that the converted weights take in MLX.
-    pub fn weightBytes(model: *const Model, precision: Precision) u64 {
-        var total = model.output_norm.len * precision.bytes() + matrixBytes(model.output, precision);
+    pub fn weightBytes(model: *const Model, precision: Precision, on_gpu: bool) u64 {
+        var total = model.output_norm.len * precision.bytes() + matrixBytes(model.output, precision, on_gpu);
         for (model.layers) |*layer| inline for (@typeInfo(Layer).@"struct".fields) |field| {
             const source = @field(layer, field.name);
             total += switch (field.type) {
                 Array => source.len * precision.bytes(),
                 ?Array => if (source) |values| values.len * precision.bytes() else 0,
-                Weights => matrixBytes(source, precision),
+                Weights => matrixBytes(source, precision, on_gpu),
                 else => comptime unreachable,
             };
         };
@@ -227,13 +256,17 @@ pub const Engine = struct {
         return total;
     }
 
-    fn matrixBytes(m: model_file.Matrix, precision: Precision) u64 {
-        if (convert.bitsFor(m.format) == null) return @as(u64, m.rows) * m.cols * precision.bytes();
-        return convert.Buffers.valueBytes(m) + 2 * convert.Buffers.groups(m) * precision.bytes();
+    fn matrixBytes(m: model_file.Matrix, precision: Precision, on_gpu: bool) u64 {
+        return switch (formOf(m, on_gpu)) {
+            .plain => @as(u64, m.rows) * m.cols * precision.bytes(),
+            .affine => convert.Buffers.valueBytes(m) + 2 * convert.Buffers.groups(m) * precision.bytes(),
+            .q6_k => q6k.Parts.size(m),
+        };
     }
 
     pub fn deinit(e: *Engine) void {
         for (e.owned.items) |array| _ = c.mlx_array_free(array);
+        if (e.q6k_kernels) |kernels| kernels.deinit();
         _ = c.mlx_clear_cache();
         _ = c.mlx_stream_free(e.stream);
         e.arena.deinit();
@@ -285,38 +318,61 @@ const Loader = struct {
     diag: *Diagnostic,
     threads: usize,
     buffers: convert.Buffers,
+    /// One row for each thread.
+    rows: []f32,
+    longest_row: usize,
 
     fn init(gpa: std.mem.Allocator, engine: *Engine, diag: *Diagnostic) Error!Loader {
-        var bytes: usize = 0;
-        var groups: usize = 0;
+        var sizes: Sizes = .{ .engine = engine };
         for (engine.model.layers) |*layer| inline for (@typeInfo(model_file.Layer).@"struct".fields) |field| {
-            if (field.type == model_file.Matrix) grow(@field(layer, field.name), &bytes, &groups);
+            if (field.type == model_file.Matrix) sizes.grow(@field(layer, field.name));
         };
-        grow(engine.model.output, &bytes, &groups);
-        const values = try gpa.alloc(u8, bytes);
+        sizes.grow(engine.model.output);
+        const threads = @min(max_threads, std.Thread.getCpuCount() catch 1);
+        const values = try gpa.alignedAlloc(u8, .of(f32), sizes.bytes);
         errdefer gpa.free(values);
-        const scales = try gpa.alloc(f32, groups);
+        const scales = try gpa.alloc(f32, sizes.groups);
         errdefer gpa.free(scales);
+        const biases = try gpa.alloc(f32, sizes.groups);
+        errdefer gpa.free(biases);
         return .{
             .engine = engine,
             .diag = diag,
-            .threads = @min(max_threads, std.Thread.getCpuCount() catch 1),
-            .buffers = .{ .values = values, .scales = scales, .biases = try gpa.alloc(f32, groups) },
+            .threads = threads,
+            .buffers = .{ .values = values, .scales = scales, .biases = biases },
+            .rows = try gpa.alloc(f32, threads * sizes.longest_row),
+            .longest_row = sizes.longest_row,
         };
     }
 
     const max_threads = 16;
 
-    fn grow(m: model_file.Matrix, bytes: *usize, groups: *usize) void {
-        if (convert.bitsFor(m.format) == null) return;
-        bytes.* = @max(bytes.*, convert.Buffers.valueBytes(m));
-        groups.* = @max(groups.*, convert.Buffers.groups(m));
-    }
+    const Sizes = struct {
+        engine: *const Engine,
+        bytes: usize = 0,
+        groups: usize = 0,
+        longest_row: usize = 0,
+
+        fn grow(s: *Sizes, m: model_file.Matrix) void {
+            switch (formOf(m, s.engine.on_gpu)) {
+                .plain => {
+                    s.bytes = @max(s.bytes, @as(usize, m.rows) * m.cols * s.engine.precision.bytes());
+                    s.longest_row = @max(s.longest_row, m.cols);
+                },
+                .affine => {
+                    s.bytes = @max(s.bytes, convert.Buffers.valueBytes(m));
+                    s.groups = @max(s.groups, convert.Buffers.groups(m));
+                },
+                .q6_k => s.bytes = @max(s.bytes, q6k.Parts.size(m)),
+            }
+        }
+    };
 
     fn deinit(l: *Loader, gpa: std.mem.Allocator) void {
-        gpa.free(l.buffers.values);
+        gpa.free(@as([]align(@alignOf(f32)) u8, @alignCast(l.buffers.values)));
         gpa.free(l.buffers.scales);
         gpa.free(l.buffers.biases);
+        gpa.free(l.rows);
     }
 
     /// Copies `data` and converts it to `wanted`. The engine frees the result.
@@ -347,42 +403,83 @@ const Loader = struct {
         const rows: c_int = @intCast(m.rows);
         const cols: c_int = @intCast(m.cols);
         const dtype = l.engine.precision.dtype();
-        const bits = convert.bitsFor(m.format) orelse {
-            const plain = try l.array(m.data, &.{ rows, cols }, c.MLX_FLOAT32, dtype);
+        l.fill(m);
+        const form = formOf(m, l.engine.on_gpu);
+        if (form == .q6_k) {
+            const parts = l.q6kParts(m);
+            const blocks = @divExact(cols, 256);
+            return .{ .q6_k = .{ .kernels = l.engine.q6k_kernels.?, .arrays = .{
+                .values = try l.array(parts.values, &.{ rows, blocks * 48 }, c.MLX_UINT32, c.MLX_UINT32),
+                .scales = try l.array(std.mem.sliceAsBytes(parts.scales), &.{ rows, blocks * 16 }, c.MLX_INT8, c.MLX_INT8),
+                .factors = try l.array(std.mem.sliceAsBytes(parts.factors), &.{ rows, blocks }, c.MLX_FLOAT16, c.MLX_FLOAT16),
+                .rows = rows,
+                .cols = cols,
+            } } };
+        }
+        if (form == .plain) {
+            const size = @as(usize, m.rows) * m.cols * l.engine.precision.bytes();
+            const plain = try l.array(l.buffers.values[0..size], &.{ rows, cols }, dtype, dtype);
             var g: Graph = .{ .stream = l.engine.stream };
             defer g.release();
-            return .{ .values = try l.finish(&g, g.op(c.mlx_transpose, .{plain})) };
-        };
-        const Work = struct {
-            matrix: model_file.Matrix,
-            out: convert.Buffers,
-            next: std.atomic.Value(usize) = .init(0),
-
-            const piece = 32;
-
-            fn run(w: *@This()) void {
-                while (true) {
-                    const begin = w.next.fetchAdd(piece, .monotonic);
-                    if (begin >= w.matrix.rows) return;
-                    convert.convertRows(w.matrix, w.out, begin, @min(begin + piece, w.matrix.rows));
-                }
-            }
-        };
-        var work: Work = .{ .matrix = m, .out = l.buffers };
-        var started: [max_threads]std.Thread = undefined;
-        var count: usize = 0;
-        while (count + 1 < l.threads) : (count += 1) started[count] = std.Thread.spawn(.{}, Work.run, .{&work}) catch break;
-        work.run();
-        for (started[0..count]) |t| t.join();
-
+            return .{ .plain = try l.finish(&g, g.op(c.mlx_transpose, .{plain})) };
+        }
+        const bits = convert.bitsFor(m.format).?;
         const groups = [_]c_int{ rows, @divExact(cols, convert.group) };
         const count_groups = convert.Buffers.groups(m);
-        return .{
+        return .{ .affine = .{
             .values = try l.array(l.buffers.values[0..convert.Buffers.valueBytes(m)], &.{ rows, @divExact(cols * bits, 32) }, c.MLX_UINT32, c.MLX_UINT32),
             .scales = try l.array(std.mem.sliceAsBytes(l.buffers.scales[0..count_groups]), &groups, c.MLX_FLOAT32, dtype),
             .biases = try l.array(std.mem.sliceAsBytes(l.buffers.biases[0..count_groups]), &groups, c.MLX_FLOAT32, dtype),
             .bits = bits,
+        } };
+    }
+
+    fn q6kParts(l: *Loader, m: model_file.Matrix) q6k.Parts {
+        return .init(m, @alignCast(l.buffers.values));
+    }
+
+    /// Converts `m` into `buffers`, to the form of `formOf`.
+    fn fill(l: *Loader, m: model_file.Matrix) void {
+        const Work = struct {
+            matrix: model_file.Matrix,
+            loader: *Loader,
+            next: std.atomic.Value(usize) = .init(0),
+
+            const piece = 32;
+
+            fn run(w: *@This(), thread: usize) void {
+                while (true) {
+                    const begin = w.next.fetchAdd(piece, .monotonic);
+                    if (begin >= w.matrix.rows) return;
+                    const end = @min(begin + piece, w.matrix.rows);
+                    const out = w.loader.buffers;
+                    switch (formOf(w.matrix, w.loader.engine.on_gpu)) {
+                        .affine => convert.convertRows(w.matrix, out, begin, end),
+                        .q6_k => w.loader.q6kParts(w.matrix).convertRows(w.matrix, begin, end),
+                        .plain => switch (w.loader.engine.precision) {
+                            .f16 => w.decode(f16, thread, begin, end),
+                            .f32 => w.decode(f32, thread, begin, end),
+                        },
+                    }
+                }
+            }
+
+            fn decode(w: *@This(), comptime T: type, thread: usize, begin: usize, end: usize) void {
+                const cols = w.matrix.cols;
+                const all: []T = @alignCast(std.mem.bytesAsSlice(T, w.loader.buffers.values));
+                const row = w.loader.rows[thread * w.loader.longest_row ..][0..cols];
+                for (begin..end) |index| {
+                    decodeRow(w.matrix, index, row);
+                    for (all[index * cols ..][0..cols], row) |*to, value| to.* = @floatCast(value);
+                }
+            }
         };
+        var work: Work = .{ .matrix = m, .loader = l };
+        var started: [max_threads]std.Thread = undefined;
+        var count: usize = 0;
+        while (count + 1 < l.threads) : (count += 1) started[count] = std.Thread.spawn(.{}, Work.run, .{ &work, count + 1 }) catch break;
+        work.run(0);
+        for (started[0..count]) |t| t.join();
     }
 };
 
@@ -390,6 +487,8 @@ pub const Options = struct {
     /// Like in `session.Options`.
     context: ?u32 = null,
     batch: u32 = session.default_batch,
+    /// The largest number of tokens for which `processAll` can return scores.
+    score_rows: u32 = 1,
     /// Looked at between batches. MLX cannot stop a calculation that has begun.
     cancel: ?*const std.atomic.Value(bool) = null,
 };
@@ -402,6 +501,7 @@ pub const Session = struct {
     cancel: ?*const std.atomic.Value(bool),
     context: u32,
     batch: u32,
+    score_rows: u32,
     /// Number of tokens in the cache.
     position: u32 = 0,
     /// Two arrays for each layer, keys and values: 1 x key/value heads x context x head size.
@@ -424,7 +524,8 @@ pub const Session = struct {
         errdefer gpa.free(results);
         const embeddings = try gpa.alloc(f32, @as(usize, batch) * settings.width);
         errdefer gpa.free(embeddings);
-        const scores = try gpa.alloc(f32, settings.vocabulary);
+        const score_rows = std.math.clamp(options.score_rows, 1, batch);
+        const scores = try gpa.alloc(f32, @as(usize, settings.vocabulary) * score_rows);
         errdefer gpa.free(scores);
         const temperatures = try gpa.alloc(f32, batch);
         errdefer gpa.free(temperatures);
@@ -452,6 +553,7 @@ pub const Session = struct {
             .cancel = options.cancel,
             .context = context,
             .batch = batch,
+            .score_rows = score_rows,
             .caches = caches,
             .results = results,
             .embeddings = embeddings,
@@ -480,19 +582,33 @@ pub const Session = struct {
             if (s.cancel) |cancel| if (cancel.load(.monotonic)) return error.Interrupted;
             const part = rest[0..@min(rest.len, s.batch)];
             rest = rest[part.len..];
-            if (!s.run(part, rest.len == 0))
+            if (!s.run(part, @intFromBool(rest.len == 0)))
                 return s.diag.fail(error.BackendFailed, "MLX: {s}", .{message});
             s.position += @intCast(part.len);
         }
-        return s.scores;
+        return s.scores[0..s.engine.model.settings.vocabulary];
     }
 
-    /// Returns false if MLX failed.
-    fn run(s: *Session, tokens: []const Token, wants_scores: bool) bool {
+    /// See `session.Session.processAll`: returns the scores after every token, for at most `score_rows`
+    /// of them.
+    pub fn processAll(s: *Session, tokens: []const Token) error{ Interrupted, BackendFailed }![]const f32 {
+        std.debug.assert(tokens.len > 0 and tokens.len <= s.score_rows and tokens.len <= s.context - s.position);
+        if (s.cancel) |cancel| if (cancel.load(.monotonic)) return error.Interrupted;
+        if (!s.run(tokens, tokens.len))
+            return s.diag.fail(error.BackendFailed, "MLX: {s}", .{message});
+        s.position += @intCast(tokens.len);
+        return s.scores[0 .. tokens.len * s.engine.model.settings.vocabulary];
+    }
+
+    /// Calculates the scores after each of the last `score_rows` tokens. Returns false if MLX failed.
+    fn run(s: *Session, tokens: []const Token, score_rows: usize) bool {
         const e = s.engine;
         const settings = &e.model.settings;
         const width: usize = settings.width;
         const n: c_int = @intCast(tokens.len);
+        // MLX frees the buffers of a calculation shortly after its results are ready. A cache that the
+        // previous calculation still refers to would be copied instead of updated in place.
+        if (c.mlx_synchronize(e.stream) != 0) return false;
         var g: Graph = .{ .stream = e.stream };
         defer g.release();
 
@@ -517,12 +633,13 @@ pub const Session = struct {
         }
 
         @memcpy(s.results[0..s.caches.len], s.caches);
-        if (!wants_scores) {
+        if (score_rows == 0) {
             g.evaluate(s.results[0..s.caches.len]);
             return !g.failed;
         }
+        const first: c_int = n - @as(c_int, @intCast(score_rows));
         const last = g.op(c.mlx_slice, .{
-            hidden, &[_]c_int{ 0, n - 1, 0 }, 3, &[_]c_int{ 1, n, @as(c_int, @intCast(width)) }, 3, &[_]c_int{ 1, 1, 1 }, 3,
+            hidden, &[_]c_int{ 0, first, 0 }, 3, &[_]c_int{ 1, n, @as(c_int, @intCast(width)) }, 3, &[_]c_int{ 1, 1, 1 }, 3,
         });
         const product = g.multiply(g.norm(last, e.output_norm, settings.norm_epsilon), e.output);
         const scores = g.op(c.mlx_astype, .{ product, @as(c.mlx_dtype, c.MLX_FLOAT32) });
@@ -531,7 +648,8 @@ pub const Session = struct {
         if (g.failed) return false;
         const values = c.mlx_array_data_float32(scores);
         if (values == null) return false;
-        @memcpy(s.scores, values[0..s.scores.len]);
+        const count = score_rows * settings.vocabulary;
+        @memcpy(s.scores[0..count], values[0..count]);
         return true;
     }
 
@@ -613,3 +731,76 @@ pub const Session = struct {
         return g.op(c.mlx_slice, .{ updated, &[_]c_int{ 0, 0, 0, 0 }, 4, &end, 4, &ones, 4 });
     }
 };
+
+test "Q6_K kernels against the scalar decoding" {
+    const formats = @import("../kernels/formats.zig");
+    const gpa = std.testing.allocator;
+    c.mlx_set_error_handler(onError, null, null);
+    var on_gpu = false;
+    try std.testing.expectEqual(0, c.mlx_metal_is_available(&on_gpu));
+    if (!on_gpu) return error.SkipZigTest;
+    errdefer std.debug.print("last message of MLX: {s}\n", .{message});
+    const stream = c.mlx_default_gpu_stream_new();
+    defer _ = c.mlx_stream_free(stream);
+    const kernels = q6k.Kernels.init().?;
+    defer kernels.deinit();
+    var prng: std.Random.DefaultPrng = .init(5);
+    const random = prng.random();
+
+    // Rows that are not a multiple of 4, and columns that do not fill the lanes of a SIMD group.
+    for ([_][2]u32{ .{ 4, 256 }, .{ 7, 512 }, .{ 261, 768 }, .{ 33, 2560 } }) |size| {
+        const rows, const cols = size;
+        const blocks = try gpa.alloc(formats.Q6K, rows * cols / 256);
+        defer gpa.free(blocks);
+        random.bytes(std.mem.sliceAsBytes(blocks));
+        for (blocks) |*b| b.d = @floatCast(1e-4 * (1 + random.float(f32)));
+        const m: model_file.Matrix = .{ .format = .q6_k, .rows = rows, .cols = cols, .data = std.mem.sliceAsBytes(blocks) };
+        const buffer = try gpa.alignedAlloc(u8, .of(f32), q6k.Parts.size(m));
+        defer gpa.free(buffer);
+        const parts: q6k.Parts = .init(m, buffer);
+        // In two pieces, as threads do it.
+        parts.convertRows(m, 2, rows);
+        parts.convertRows(m, 0, 2);
+
+        const exact = try gpa.alloc(f32, rows * cols);
+        defer gpa.free(exact);
+        for (0..rows) |row| decodeRow(m, row, exact[row * cols ..][0..cols]);
+
+        for ([_]c_int{ 1, 3, q6k.max_direct, q6k.max_direct + 1, 70 }) |n| for ([_]Precision{ .f16, .f32 }) |precision| {
+            const count: usize = @intCast(n);
+            // Small whole numbers are exact in F16.
+            const x = try gpa.alloc(f32, count * cols);
+            defer gpa.free(x);
+            for (x) |*v| v.* = @floatFromInt(random.intRangeAtMost(i32, -8, 8));
+
+            var g: Graph = .{ .stream = stream };
+            defer g.release();
+            const r: c_int = @intCast(rows);
+            const k: c_int = @intCast(cols);
+            const input = g.op(c.mlx_astype, .{ g.own(c.mlx_array_new_data(x.ptr, &[_]c_int{ 1, n, k }, 3, c.MLX_FLOAT32)), precision.dtype() });
+            const weights: Weights = .{ .q6_k = .{ .kernels = &kernels, .arrays = .{
+                .values = g.own(c.mlx_array_new_data(parts.values.ptr, &[_]c_int{ r, @divExact(k * 3, 16) }, 2, c.MLX_UINT32)),
+                .scales = g.own(c.mlx_array_new_data(parts.scales.ptr, &[_]c_int{ r, @divExact(k, 16) }, 2, c.MLX_INT8)),
+                .factors = g.own(c.mlx_array_new_data(parts.factors.ptr, &[_]c_int{ r, @divExact(k, 256) }, 2, c.MLX_FLOAT16)),
+                .rows = r,
+                .cols = k,
+            } } };
+            const product = g.op(c.mlx_astype, .{ g.multiply(input, weights), @as(c.mlx_dtype, c.MLX_FLOAT32) });
+            const contiguous = g.op(c.mlx_contiguous, .{ product, false });
+            g.evaluate(&.{contiguous});
+            try std.testing.expect(!g.failed);
+            const results = c.mlx_array_data_float32(contiguous)[0 .. count * rows];
+            for (0..count) |i| for (0..rows) |row| {
+                var expected: f64 = 0;
+                var magnitude: f64 = 0;
+                for (exact[row * cols ..][0..cols], x[i * cols ..][0..cols]) |w, v| {
+                    expected += @as(f64, w) * v;
+                    magnitude += @abs(@as(f64, w) * v);
+                }
+                // F16 rounds to 11 bits, both the unpacked weights and the result.
+                const tolerance = magnitude * @as(f64, if (precision == .f16) 1.0 / 1024.0 else 1e-6);
+                try std.testing.expectApproxEqAbs(expected, results[i * rows + row], tolerance);
+            };
+        };
+    }
+}

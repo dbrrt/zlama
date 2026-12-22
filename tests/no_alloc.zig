@@ -40,8 +40,10 @@ const LockedAllocator = struct {
     }
 };
 
-/// The size of the process's mappings, in pages.
+/// The size of the process's mappings, in pages. Only Linux tells it. Elsewhere this is always 0, and
+/// only the allocator is checked.
 fn mappedPages() !usize {
+    if (@import("builtin").os.tag != .linux) return 0;
     var buffer: [256]u8 = undefined;
     const text = try std.Io.Dir.cwd().readFile(std.testing.io, "/proc/self/statm", &buffer);
     return std.fmt.parseInt(usize, text[0..std.mem.indexOfScalar(u8, text, ' ').?], 10);

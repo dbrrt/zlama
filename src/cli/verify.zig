@@ -213,6 +213,7 @@ fn checkPrompt(
     try vocabulary.encode(gpa, prompt.text, if (prompt.parse_special) .recognise else .ignore, &tokens);
 
     var result: Totals = .{ .prompts = 1, .positions = prompt.output_tokens.len };
+    var worst_position: usize = 0;
     if (firstDifference(tokens.items, prompt.prompt_tokens)) |at| {
         result.token_differences = 1;
         try out.print("  {s}: tokens differ from position {d}\n", .{ prompt.id, at });
@@ -227,7 +228,10 @@ fn checkPrompt(
             const difference = @abs(@as(f64, scores[candidate[0]]) - candidate[1]);
             result.compared_scores += 1;
             result.squared_differences += difference * difference;
-            result.largest_difference = @max(result.largest_difference, difference);
+            if (difference > result.largest_difference) {
+                result.largest_difference = difference;
+                worst_position = i;
+            }
         }
         const choice = session.greedy(scores);
         const outcome = judge(top, gaps, choice, tolerance);
@@ -242,8 +246,9 @@ fn checkPrompt(
         if (referenceScore(top, choice)) |score| try out.print("{d:.4}", .{score}) else try out.writeAll("not listed");
         try out.print(" in the reference); zlama's scores: {d:.4} and {d:.4}\n", .{ scores[expected], scores[choice] });
     }
-    try out.print("{s}: tokens {s}, {d} positions, {d} mismatches, {d} near-ties\n", .{
-        prompt.id, if (result.token_differences == 0) "ok" else "DIFFER", result.positions, result.mismatches, result.near_ties,
+    try out.print("{s}: tokens {s}, {d} positions, {d} mismatches, {d} near-ties, score difference {d:.3}, largest {d:.2} at position {d}\n", .{
+        prompt.id,                if (result.token_differences == 0) "ok" else "DIFFER", result.positions, result.mismatches, result.near_ties,
+        result.scoreDifference(), result.largest_difference,                             worst_position,
     });
     return result;
 }

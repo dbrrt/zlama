@@ -45,13 +45,21 @@ fn largestDifference(comptime family: []const u8, format: Format, id: u32, preci
     defer engine.deinit();
     var largest: f32 = 0;
     for ([_]u32{ 1, 7, 64 }) |batch| {
-        var s: zlama.mlx.Session = try .init(gpa, &engine, .{ .batch = batch }, &diag);
+        var s: zlama.mlx.Session = try .init(gpa, &engine, .{ .batch = batch, .score_rows = 5 }, &diag);
         defer s.deinit();
-        while (s.position < tokens.len) {
-            // Prompts of more than one batch, and single tokens.
-            const count = @min(tokens.len - s.position, if (s.position % 2 == 0) batch + 3 else 1);
-            const scores = try s.process(tokens[s.position..][0..count]);
-            for (expected[(s.position - 1) * vocabulary ..][0..vocabulary], scores) |e, v| {
+        var turn: usize = 0;
+        while (s.position < tokens.len) : (turn += 1) {
+            // Prompts of more than one batch, single tokens, and a few tokens with scores for each of
+            // them, as a draft model needs them.
+            const count = @min(tokens.len - s.position, switch (turn % 3) {
+                0 => batch + 3,
+                1 => 1,
+                else => 4,
+            });
+            const part = tokens[s.position..][0..count];
+            const rows = if (count <= s.score_rows) count else 1;
+            const scores = if (rows == count) try s.processAll(part) else try s.process(part);
+            for (expected[(s.position - rows) * vocabulary ..][0 .. rows * vocabulary], scores) |e, v| {
                 // `@max` would drop NaN.
                 if (!std.math.isFinite(v)) return error.ScoreIsNotFinite;
                 largest = @max(largest, @abs(e - v));
@@ -67,9 +75,8 @@ test "MLX gives the scores of the exact weights" {
         const format, const id = case;
         for ([_]zlama.mlx.Precision{ .f32, .f16 }) |precision| {
             // The largest scores are about 2. The largest differences seen are 0.0014 in F32, from the
-            // F16 cache and different roundings, 0.007 in F16, and 0.029 for Q6_K, whose weights
-            // are rounded to 8 bits.
-            const limit: f32 = if (format == .q6_k) 0.05 else switch (precision) {
+            // F16 cache and different roundings, and 0.007 in F16.
+            const limit: f32 = switch (precision) {
                 .f32 => 0.003,
                 .f16 => 0.015,
             };
@@ -120,15 +127,18 @@ test "the cache keeps its memory" {
     const places = try arena.allocator().alloc([*c]const u16, s.caches.len);
     for (places, s.caches) |*place, cache| place.* = c.mlx_array_data_uint16(cache);
     _ = try s.process(&.{ 1, 2, 3 });
-    var before: usize = 0;
-    try std.testing.expectEqual(0, c.mlx_get_active_memory(&before));
+    const before = try settledMemory(&engine);
     for (0..90) |i| _ = try s.process(&.{@intCast(i)});
-    var after: usize = 0;
-    try std.testing.expectEqual(0, c.mlx_get_active_memory(&after));
-
-    try std.testing.expectEqual(before, after);
+    try std.testing.expectEqual(before, try settledMemory(&engine));
     // A copy for every token would be at another place.
     for (places, s.caches) |place, cache| try std.testing.expectEqual(place, c.mlx_array_data_uint16(cache));
+}
+
+/// Metal gives back the buffers of a graph only after its last command has ended, which can be later
+/// than the result.
+fn settledMemory(engine: *const zlama.mlx.Engine) !u64 {
+    try std.testing.expectEqual(0, zlama.mlx.c.mlx_synchronize(engine.stream));
+    return activeMemory();
 }
 
 fn activeMemory() !u64 {
@@ -142,7 +152,7 @@ test "the memory for weights and cache is known in advance" {
     defer arena.deinit();
     var diag: zlama.Diagnostic = .{};
     // Vectors, quantised matrices and periods; then matrices in F32.
-    inline for (.{ .{ "mistral3", .q5_k, 13 }, .{ "qwen3", .f32, 0 } }) |case| {
+    inline for (.{ .{ "mistral3", .q5_k, 13 }, .{ "qwen3", .q6_k, 14 }, .{ "qwen3", .f32, 0 } }) |case| {
         const family, const format, const id = case;
         var model = try random_model.load(arena.allocator(), family, format, id, 7, &diag);
         defer model.deinit();
@@ -156,7 +166,7 @@ test "the memory for weights and cache is known in advance" {
             const reserved = try activeMemory();
             // MLX rounds each of about 40 arrays up, on Metal to pages of 16 KiB.
             const rounding = 40 * 16 * 1024;
-            try expectWithin(zlama.mlx.Engine.weightBytes(&model, precision), loaded - start, rounding);
+            try expectWithin(zlama.mlx.Engine.weightBytes(&model, precision, engine.on_gpu), loaded - start, rounding);
             try expectWithin(zlama.mlx.Session.cacheBytes(&model, 100), reserved - loaded, rounding);
         }
     }
@@ -174,7 +184,8 @@ test "what does not fit in the GPU's memory is refused" {
     var model = try random_model.load(arena.allocator(), "qwen3", .q4_k, 12, 7, &diag);
     defer model.deinit();
     const start = try activeMemory();
-    const weights = zlama.mlx.Engine.weightBytes(&model, .f16);
+    // Q4_K takes the same memory everywhere.
+    const weights = zlama.mlx.Engine.weightBytes(&model, .f16, false);
     try std.testing.expectError(error.OutOfMemory, zlama.mlx.checkMemory(start + weights - 1, weights, "the weights need", "", &diag));
     try zlama.mlx.checkMemory(start + weights, weights, "the weights need", "", &diag);
 
@@ -187,4 +198,82 @@ test "what does not fit in the GPU's memory is refused" {
     try std.testing.expectEqual(before, try activeMemory());
     var s: zlama.mlx.Session = try .init(gpa, &engine, .{ .context = 99 }, &diag);
     s.deinit();
+}
+
+const Generator = zlama.speculative.GeneratorFor(zlama.mlx.Session);
+
+/// How far the generated tokens are from the best ones, measured by the scores that the model gives
+/// when it processes one token at a time.
+const Choices = struct {
+    /// The largest amount by which a generated token scored below the best one.
+    largest_gap: f32 = 0,
+    proposed: usize = 0,
+    accepted: usize = 0,
+};
+
+fn generateWithDraft(target: *zlama.mlx.Engine, draft: ?*zlama.mlx.Engine, proposals: u32, diag: *zlama.Diagnostic) !Choices {
+    const context = 100;
+    const prompt = [_]zlama.tokenizer.Token{ 5, 100, 42, 7, 260 };
+    var history: [context + 1]zlama.tokenizer.Token = undefined;
+    var s: zlama.mlx.Session = try .init(gpa, target, .{ .context = context, .score_rows = proposals + 1 }, diag);
+    defer s.deinit();
+    var d: ?zlama.mlx.Session = if (draft) |engine| try .init(gpa, engine, .{ .context = context }, diag) else null;
+    defer if (d) |*session| session.deinit();
+    var g: Generator = .init(&s, if (d) |*session| .{ .session = session, .proposals = proposals, .min_probability = 0 } else null, 0, &history);
+    _ = try g.start(&prompt);
+    while (!g.isFull()) _ = try g.next();
+    try std.testing.expectEqual(context + 1, g.len);
+
+    var check: zlama.mlx.Session = try .init(gpa, target, .{ .context = context }, diag);
+    defer check.deinit();
+    var result: Choices = .{ .proposed = g.proposed, .accepted = g.accepted };
+    var scores = try check.process(&prompt);
+    for (history[prompt.len..], prompt.len..) |token, position| {
+        result.largest_gap = @max(result.largest_gap, std.mem.max(f32, scores) - scores[token]);
+        if (position < context) scores = try check.process(&.{token});
+    }
+    return result;
+}
+
+test "a draft model only proposes: every token is one that the model would choose itself" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var diag: zlama.Diagnostic = .{};
+    errdefer std.debug.print("{s}\n", .{diag.message()});
+    // Q6_K takes the kernels of our own on Metal, and Q4_K those of MLX.
+    inline for (.{ .{ "mistral3", .q4_k, 12 }, .{ "qwen3", .q6_k, 14 } }) |case| {
+        const family, const format, const id = case;
+        var model = try random_model.load(arena.allocator(), family, format, id, 3, &diag);
+        defer model.deinit();
+        var other = try random_model.load(arena.allocator(), family, format, id, 4, &diag);
+        defer other.deinit();
+        for ([_]zlama.mlx.Precision{ .f32, .f16 }) |precision| {
+            var engine: zlama.mlx.Engine = try .init(gpa, &model, precision, &diag);
+            defer engine.deinit();
+            var other_engine: zlama.mlx.Engine = try .init(gpa, &other, precision, &diag);
+            defer other_engine.deinit();
+
+            // Without a draft model, every token is the best one.
+            try std.testing.expectEqual(0, (try generateWithDraft(&engine, null, 0, &diag)).largest_gap);
+            // The scores of a batch differ from those of single tokens by rounding, so a token can
+            // be chosen that is not the best one by that much. The largest scores are about 2, and
+            // the largest gaps seen are GAP_F32 in F32 and GAP_F16 in F16.
+            const limit: f32 = switch (precision) {
+                .f32 => 1.0,
+                .f16 => 1.0,
+            };
+            for ([_]u32{ 1, 5 }) |proposals| {
+                // The same model proposes good tokens. A model with other weights proposes mostly bad ones.
+                const same = try generateWithDraft(&engine, &engine, proposals, &diag);
+                const bad = try generateWithDraft(&engine, &other_engine, proposals, &diag);
+                errdefer std.debug.print("{s} {t} {t}, {d} proposals: gaps {d} and {d}, accepted {d} of {d} and {d} of {d}\n", .{
+                    family, format, precision, proposals, same.largest_gap, bad.largest_gap, same.accepted, same.proposed, bad.accepted, bad.proposed,
+                });
+                if (std.c.getenv("ZLAMA_PRINT_GAPS") != null) std.debug.print("GAPS {s} {t} {t} {d}: {d} {d}, {d}/{d} {d}/{d}\n", .{ family, format, precision, proposals, same.largest_gap, bad.largest_gap, same.accepted, same.proposed, bad.accepted, bad.proposed });
+                try std.testing.expect(same.largest_gap <= limit and bad.largest_gap <= limit);
+                try std.testing.expect(same.accepted * 10 >= same.proposed * 9 and same.accepted > 0);
+                try std.testing.expect(bad.accepted * 2 < bad.proposed);
+            }
+        }
+    }
 }

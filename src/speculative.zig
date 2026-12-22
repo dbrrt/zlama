@@ -2,8 +2,11 @@
 //!
 //! The large model checks several proposed tokens in one pass over its weights, which costs little
 //! more than a pass for one token. Only tokens that the large model would have chosen itself are kept,
-//! and its scores do not depend on how tokens are divided into batches. So the output is the same as
-//! without any proposals.
+//! and on the CPU its scores do not depend on how tokens are divided into batches. So the output is the
+//! same as without any proposals.
+//!
+//! MLX calculates a batch with other kernels than a single token, so its scores differ in their last
+//! bits. There, another token can be chosen where two scores are almost equal.
 
 const std = @import("std");
 const Diagnostic = @import("Diagnostic.zig");
@@ -14,120 +17,128 @@ const Token = @import("tokenizer.zig").Token;
 
 pub const max_proposals = 32;
 
-pub const Generator = struct {
-    target: *Session,
-    draft: ?Draft,
-    /// The largest number of tokens to propose from a repeat in the text. 0 turns this off.
-    lookup: u32,
-    /// All tokens so far. The last one has not been processed by the target.
-    history: []Token,
-    len: usize = 0,
-    proposed: usize = 0,
-    accepted: usize = 0,
-    /// The same for tokens from repeats, which are not counted above.
-    repeats_proposed: usize = 0,
-    repeats_accepted: usize = 0,
+/// Generation on the CPU.
+pub const Generator = GeneratorFor(Session);
 
-    pub const Draft = struct {
-        session: *Session,
-        /// The largest number of tokens to propose at once. The target needs one more score row.
-        proposals: u32,
-        /// Stop proposing after a token to which the draft model gives a smaller probability.
-        min_probability: f32,
-    };
+/// `S` is the session of a backend: `session.Session`, or the one of MLX.
+pub fn GeneratorFor(comptime S: type) type {
+    return struct {
+        target: *S,
+        draft: ?Draft,
+        /// The largest number of tokens to propose from a repeat in the text. 0 turns this off.
+        lookup: u32,
+        /// All tokens so far. The last one has not been processed by the target.
+        history: []Token,
+        len: usize = 0,
+        proposed: usize = 0,
+        accepted: usize = 0,
+        /// The same for tokens from repeats, which are not counted above.
+        repeats_proposed: usize = 0,
+        repeats_accepted: usize = 0,
 
-    /// `history` needs one more place than the context has.
-    pub fn init(target: *Session, draft: ?Draft, lookup: u32, history: []Token) Generator {
-        std.debug.assert(history.len > target.context);
-        if (draft) |d| std.debug.assert(d.proposals <= max_proposals and
-            d.proposals < target.score_rows and d.session.context >= target.context);
-        std.debug.assert(lookup <= max_proposals and lookup < target.score_rows);
-        return .{ .target = target, .draft = draft, .lookup = lookup, .history = history };
-    }
-
-    /// Processes the prompt and returns the first new token.
-    pub fn start(g: *Generator, prompt: []const Token) error{Interrupted}!Token {
-        std.debug.assert(g.len == 0);
-        @memcpy(g.history[0..prompt.len], prompt);
-        g.len = prompt.len;
-        if (g.draft) |d| _ = try d.session.process(prompt);
-        g.append(session.greedy(try g.target.process(prompt)));
-        return g.history[g.len - 1];
-    }
-
-    /// Whether the context has no room for the last token, so `next` must not be called.
-    pub fn isFull(g: *const Generator) bool {
-        return g.target.position == g.target.context;
-    }
-
-    /// Returns the tokens that follow, at least one. They are valid until the next call.
-    pub fn next(g: *Generator) error{Interrupted}![]const Token {
-        const begin = g.len;
-        std.debug.assert(g.target.position + 1 == begin);
-        // A repeat costs nothing to find, so the draft model only runs without one.
-        const repeats = g.proposeRepeat();
-        const count = if (repeats > 0) repeats else if (g.draft) |d| try g.propose(d) else 0;
-        const vocabulary = g.target.model.settings.vocabulary;
-        // The proposals already follow the last token in `history`.
-        const scores = if (count == 0)
-            try g.target.process(g.history[begin - 1 ..][0..1])
-        else
-            try g.target.processAll(g.history[begin - 1 ..][0 .. count + 1]);
-
-        var kept: usize = 0;
-        const last = while (true) : (kept += 1) {
-            const own = session.greedy(scores[kept * vocabulary ..][0..vocabulary]);
-            if (kept == count or own != g.history[begin + kept]) break own;
+        pub const Draft = struct {
+            session: *S,
+            /// The largest number of tokens to propose at once. The target needs one more score row.
+            proposals: u32,
+            /// Stop proposing after a token to which the draft model gives a smaller probability.
+            min_probability: f32,
         };
-        g.len = begin + kept;
-        g.append(last);
-        if (repeats > 0) {
-            g.repeats_proposed += count;
-            g.repeats_accepted += kept;
-        } else {
-            g.proposed += count;
-            g.accepted += kept;
+
+        /// `history` needs one more place than the context has.
+        pub fn init(target: *S, draft: ?Draft, lookup: u32, history: []Token) Self {
+            std.debug.assert(history.len > target.context);
+            if (draft) |d| std.debug.assert(d.proposals <= max_proposals and
+                d.proposals < target.score_rows and d.session.context >= target.context);
+            std.debug.assert(lookup <= max_proposals and lookup < target.score_rows);
+            return .{ .target = target, .draft = draft, .lookup = lookup, .history = history };
         }
-        // Forgetting tokens only needs a lower position. The cache is overwritten later.
-        g.target.position = @intCast(g.len - 1);
-        if (g.draft) |d| d.session.position = @min(d.session.position, g.target.position);
-        return g.history[begin..g.len];
-    }
 
-    fn append(g: *Generator, token: Token) void {
-        g.history[g.len] = token;
-        g.len += 1;
-    }
-
-    /// The number of tokens that fit in the context after the last one.
-    fn room(g: *const Generator) usize {
-        return g.target.context - g.target.position - 1;
-    }
-
-    /// Like `propose`, with the tokens that followed the same text earlier.
-    fn proposeRepeat(g: *Generator) usize {
-        const repeat = findRepeat(g.history[0..g.len], g.lookup) orelse return 0;
-        // The longer the repeat, the more likely it is to go on.
-        const count = @min(repeat.length, g.room());
-        // One at a time, because the proposals can overlap the text that they are copied from.
-        for (0..count) |i| g.history[g.len + i] = g.history[repeat.end + i];
-        return count;
-    }
-
-    /// Writes proposals behind the tokens in `history`, and returns their number.
-    fn propose(g: *Generator, d: Draft) error{Interrupted}!usize {
-        const limit = @min(d.proposals, g.room());
-        var count: usize = 0;
-        while (count < limit) : (count += 1) {
-            const end = g.len + count;
-            const scores = try d.session.process(g.history[d.session.position..end]);
-            const token = session.greedy(scores);
-            if (d.min_probability > 0 and probability(scores, token) < d.min_probability) break;
-            g.history[end] = token;
+        /// Processes the prompt and returns the first new token.
+        pub fn start(g: *Self, prompt: []const Token) !Token {
+            std.debug.assert(g.len == 0);
+            @memcpy(g.history[0..prompt.len], prompt);
+            g.len = prompt.len;
+            if (g.draft) |d| _ = try d.session.process(prompt);
+            g.append(session.greedy(try g.target.process(prompt)));
+            return g.history[g.len - 1];
         }
-        return count;
-    }
-};
+
+        /// Whether the context has no room for the last token, so `next` must not be called.
+        pub fn isFull(g: *const Self) bool {
+            return g.target.position == g.target.context;
+        }
+
+        /// Returns the tokens that follow, at least one. They are valid until the next call.
+        pub fn next(g: *Self) ![]const Token {
+            const begin = g.len;
+            std.debug.assert(g.target.position + 1 == begin);
+            // A repeat costs nothing to find, so the draft model only runs without one.
+            const repeats = g.proposeRepeat();
+            const count = if (repeats > 0) repeats else if (g.draft) |d| try g.propose(d) else 0;
+            // The proposals already follow the last token in `history`.
+            const scores = if (count == 0)
+                try g.target.process(g.history[begin - 1 ..][0..1])
+            else
+                try g.target.processAll(g.history[begin - 1 ..][0 .. count + 1]);
+            const vocabulary = scores.len / (count + 1);
+
+            var kept: usize = 0;
+            const last = while (true) : (kept += 1) {
+                const own = session.greedy(scores[kept * vocabulary ..][0..vocabulary]);
+                if (kept == count or own != g.history[begin + kept]) break own;
+            };
+            g.len = begin + kept;
+            g.append(last);
+            if (repeats > 0) {
+                g.repeats_proposed += count;
+                g.repeats_accepted += kept;
+            } else {
+                g.proposed += count;
+                g.accepted += kept;
+            }
+            // Forgetting tokens only needs a lower position. The cache is overwritten later.
+            g.target.position = @intCast(g.len - 1);
+            if (g.draft) |d| d.session.position = @min(d.session.position, g.target.position);
+            return g.history[begin..g.len];
+        }
+
+        fn append(g: *Self, token: Token) void {
+            g.history[g.len] = token;
+            g.len += 1;
+        }
+
+        /// The number of tokens that fit in the context after the last one.
+        fn room(g: *const Self) usize {
+            return g.target.context - g.target.position - 1;
+        }
+
+        /// Like `propose`, with the tokens that followed the same text earlier.
+        fn proposeRepeat(g: *Self) usize {
+            const repeat = findRepeat(g.history[0..g.len], g.lookup) orelse return 0;
+            // The longer the repeat, the more likely it is to go on.
+            const count = @min(repeat.length, g.room());
+            // One at a time, because the proposals can overlap the text that they are copied from.
+            for (0..count) |i| g.history[g.len + i] = g.history[repeat.end + i];
+            return count;
+        }
+
+        /// Writes proposals behind the tokens in `history`, and returns their number.
+        fn propose(g: *Self, d: Draft) !usize {
+            const limit = @min(d.proposals, g.room());
+            var count: usize = 0;
+            while (count < limit) : (count += 1) {
+                const end = g.len + count;
+                const scores = try d.session.process(g.history[d.session.position..end]);
+                const token = session.greedy(scores);
+                if (d.min_probability > 0 and probability(scores, token) < d.min_probability) break;
+                g.history[end] = token;
+            }
+            return count;
+        }
+
+        const Self = @This();
+    };
+}
 
 /// Shorter repeats are mostly chance.
 const min_repeat = 3;

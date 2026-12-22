@@ -33,7 +33,8 @@ fn catchInterrupt() void {
 const default_draft_tokens = 4;
 /// In percent. Without a limit, most proposals for prose are wrong and cost more than they save.
 const default_min_probability = 60;
-const default_lookup_tokens = 8;
+/// Off with MLX unless asked for, because proposals can change the output there; see `speculative.zig`.
+const default_lookup_tokens: std.EnumArray(args.Backend, u32) = .init(.{ .cpu = 8, .mlx = 0 });
 
 const StopReason = enum { end, limit, context, interrupted };
 
@@ -62,27 +63,6 @@ pub fn run(
         try vocabulary.encode(gpa, text, .recognise, &prompt);
     }
 
-    if (options.backend == .mlx) {
-        if (!mlx.available) return mlx.missing(diag);
-        var engine = mlx.open(gpa, model, options.mlx_precision, diag) catch |err| return mlx.exitCode(err);
-        defer engine.deinit();
-        var s = mlx.backend.Session.init(gpa, &engine, .{ .context = options.context, .cancel = &interrupted }, diag) catch |err| return mlx.exitCode(err);
-        defer s.deinit();
-        if (prompt.items.len > s.context) return promptTooLong(prompt.items.len, s.context, diag);
-        var generator: OneByOne(@TypeOf(s)) = .{ .session = &s };
-        return answer(io, &generator, &vocabulary, prompt.items, options.max_tokens);
-    }
-
-    var engine = runtime.Runtime.init(io, gpa, model, .{
-        .threads = options.threads,
-        .threads_batch = options.threads_batch,
-        .scalar = options.scalar,
-    }, diag) catch |err| return switch (err) {
-        error.TooManyThreads => .usage,
-        error.OutOfMemory => .out_of_memory,
-    };
-    defer engine.deinit();
-
     var draft_file: ?gguf.MappedFile = null;
     defer if (draft_file) |file| file.close();
     var draft_model: ?Model = null;
@@ -96,20 +76,48 @@ pub fn run(
         draft_model = try Model.load(gpa, draft_file.?.bytes, diag);
         draft_model.?.is_mapped = true;
         speculative.checkVocabularies(model, &draft_model.?, diag) catch return .bad_model;
-        engine.add(io, &draft_model.?, diag) catch return .out_of_memory;
     }
+    const lookup_tokens = options.lookup_tokens orelse default_lookup_tokens.get(options.backend);
+    const score_rows = @max(draft_tokens, lookup_tokens) + 1;
+    // Both contexts hold the same tokens.
+    const draft_context = options.context orelse @min(session.default_context, model.settings.context_limit);
+
+    if (options.backend == .mlx) {
+        if (!mlx.available) return mlx.missing(diag);
+        const Session = mlx.backend.Session;
+        var engine = mlx.open(gpa, model, options.mlx_precision, diag) catch |err| return mlx.exitCode(err);
+        defer engine.deinit();
+        var draft_engine: ?mlx.backend.Engine = null;
+        defer if (draft_engine) |*e| e.deinit();
+        if (draft_model) |*m| draft_engine = mlx.init(gpa, m, options.mlx_precision, diag) catch |err| return mlx.exitCode(err);
+
+        var s = Session.init(gpa, &engine, .{ .context = options.context, .score_rows = score_rows, .cancel = &interrupted }, diag) catch |err| return mlx.exitCode(err);
+        defer s.deinit();
+        var draft: ?Session = null;
+        defer if (draft) |*d| d.deinit();
+        if (draft_engine) |*e| draft = Session.init(gpa, e, .{ .context = draft_context, .cancel = &interrupted }, diag) catch |err| return mlx.exitCode(err);
+        return generateWith(Session, io, gpa, &s, if (draft) |*d| d else null, options, draft_tokens, lookup_tokens, &vocabulary, prompt.items, diag);
+    }
+
+    var engine = runtime.Runtime.init(io, gpa, model, .{
+        .threads = options.threads,
+        .threads_batch = options.threads_batch,
+        .scalar = options.scalar,
+    }, diag) catch |err| return switch (err) {
+        error.TooManyThreads => .usage,
+        error.OutOfMemory => .out_of_memory,
+    };
+    defer engine.deinit();
+    if (draft_model) |*m| engine.add(io, m, diag) catch return .out_of_memory;
 
     var session_options: session.Options = .on(&engine);
     session_options.context = options.context;
     session_options.cancel = &interrupted;
     var draft_options = session_options;
-    const lookup_tokens = options.lookup_tokens orelse default_lookup_tokens;
-    session_options.score_rows = @max(draft_tokens, lookup_tokens) + 1;
+    session_options.score_rows = score_rows;
     var required = session.Session.requiredBytes(model, session_options);
     if (draft_model) |*m| {
-        // Both contexts hold the same tokens.
-        const context = options.context orelse @min(session.default_context, model.settings.context_limit);
-        draft_options.context = context;
+        draft_options.context = draft_context;
         required += session.Session.requiredBytes(m, draft_options);
     }
     if (runtime.availableMemory(io)) |available| {
@@ -127,17 +135,34 @@ pub fn run(
         error.ContextTooLarge => .usage,
         error.OutOfMemory => .out_of_memory,
     };
-    if (prompt.items.len > s.context) return promptTooLong(prompt.items.len, s.context, diag);
+    return generateWith(session.Session, io, gpa, &s, if (draft) |*d| d else null, options, draft_tokens, lookup_tokens, &vocabulary, prompt.items, diag);
+}
 
+/// Generates with sessions of any backend. `draft` proposes at most `draft_tokens` tokens at once, and
+/// a repeat in the text at most `lookup_tokens`.
+fn generateWith(
+    comptime Session: type,
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    s: *Session,
+    draft: ?*Session,
+    options: args.Generate,
+    draft_tokens: u32,
+    lookup_tokens: u32,
+    vocabulary: *const tokenizer.Tokenizer,
+    prompt: []const Token,
+    diag: *Diagnostic,
+) !args.ExitCode {
+    if (prompt.len > s.context) return promptTooLong(prompt.len, s.context, diag);
     const history = gpa.alloc(Token, s.context + 1) catch
         return diag.fail(args.ExitCode.out_of_memory, "there is not enough memory", .{});
     defer gpa.free(history);
-    var generator: speculative.Generator = .init(&s, if (draft) |*d| .{
+    var generator: speculative.GeneratorFor(Session) = .init(s, if (draft) |d| .{
         .session = d,
         .proposals = @min(draft_tokens, s.score_rows - 1),
         .min_probability = @as(f32, @floatFromInt(options.draft_min_probability orelse default_min_probability)) / 100,
     } else null, @min(lookup_tokens, s.score_rows - 1), history);
-    const code = try answer(io, &generator, &vocabulary, prompt.items, options.max_tokens);
+    const code = try answer(io, &generator, vocabulary, prompt, options.max_tokens);
     if (draft != null) std.debug.print("draft: {d} of {d} proposed tokens accepted\n", .{ generator.accepted, generator.proposed });
     if (generator.repeats_proposed > 0) std.debug.print("repeats: {d} of {d} proposed tokens accepted\n", .{ generator.repeats_accepted, generator.repeats_proposed });
     return code;
@@ -145,30 +170,6 @@ pub fn run(
 
 fn promptTooLong(tokens: usize, context: usize, diag: *Diagnostic) args.ExitCode {
     return diag.fail(args.ExitCode.out_of_memory, "the prompt has {d} tokens, which do not fit in the context of {d}", .{ tokens, context });
-}
-
-/// Generates one token at a time with a session of any backend, with the interface of `speculative.Generator`.
-fn OneByOne(comptime Session: type) type {
-    return struct {
-        session: *Session,
-        last: [1]Token = undefined,
-
-        const Self = @This();
-
-        fn start(g: *Self, prompt: []const Token) !Token {
-            g.last[0] = session.greedy(try g.session.process(prompt));
-            return g.last[0];
-        }
-
-        fn isFull(g: *const Self) bool {
-            return g.session.position == g.session.context;
-        }
-
-        fn next(g: *Self) ![]const Token {
-            g.last[0] = session.greedy(try g.session.process(&g.last));
-            return &g.last;
-        }
-    };
 }
 
 /// Processes the prompt, prints what follows it, and then the speed.
