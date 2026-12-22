@@ -31,6 +31,9 @@ fn catchInterrupt() void {
 }
 
 const default_draft_tokens = 4;
+/// In percent. Without a limit, most proposals for prose are wrong and cost more than they save.
+const default_min_probability = 60;
+const default_lookup_tokens = 8;
 
 const StopReason = enum { end, limit, context, interrupted };
 
@@ -100,7 +103,8 @@ pub fn run(
     session_options.context = options.context;
     session_options.cancel = &interrupted;
     var draft_options = session_options;
-    session_options.score_rows = draft_tokens + 1;
+    const lookup_tokens = options.lookup_tokens orelse default_lookup_tokens;
+    session_options.score_rows = @max(draft_tokens, lookup_tokens) + 1;
     var required = session.Session.requiredBytes(model, session_options);
     if (draft_model) |*m| {
         // Both contexts hold the same tokens.
@@ -131,10 +135,11 @@ pub fn run(
     var generator: speculative.Generator = .init(&s, if (draft) |*d| .{
         .session = d,
         .proposals = @min(draft_tokens, s.score_rows - 1),
-        .min_probability = @as(f32, @floatFromInt(options.draft_min_probability orelse 0)) / 100,
-    } else null, history);
+        .min_probability = @as(f32, @floatFromInt(options.draft_min_probability orelse default_min_probability)) / 100,
+    } else null, @min(lookup_tokens, s.score_rows - 1), history);
     const code = try answer(io, &generator, &vocabulary, prompt.items, options.max_tokens);
     if (draft != null) std.debug.print("draft: {d} of {d} proposed tokens accepted\n", .{ generator.accepted, generator.proposed });
+    if (generator.repeats_proposed > 0) std.debug.print("repeats: {d} of {d} proposed tokens accepted\n", .{ generator.repeats_accepted, generator.repeats_proposed });
     return code;
 }
 

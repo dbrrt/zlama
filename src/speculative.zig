@@ -1,9 +1,9 @@
-//! Generation, with an optional smaller model that proposes tokens.
+//! Generation, with tokens proposed by a repeat in the text so far or by an optional smaller model.
 //!
 //! The large model checks several proposed tokens in one pass over its weights, which costs little
 //! more than a pass for one token. Only tokens that the large model would have chosen itself are kept,
 //! and its scores do not depend on how tokens are divided into batches. So the output is the same as
-//! without the small model.
+//! without any proposals.
 
 const std = @import("std");
 const Diagnostic = @import("Diagnostic.zig");
@@ -17,11 +17,16 @@ pub const max_proposals = 32;
 pub const Generator = struct {
     target: *Session,
     draft: ?Draft,
+    /// The largest number of tokens to propose from a repeat in the text. 0 turns this off.
+    lookup: u32,
     /// All tokens so far. The last one has not been processed by the target.
     history: []Token,
     len: usize = 0,
     proposed: usize = 0,
     accepted: usize = 0,
+    /// The same for tokens from repeats, which are not counted above.
+    repeats_proposed: usize = 0,
+    repeats_accepted: usize = 0,
 
     pub const Draft = struct {
         session: *Session,
@@ -32,11 +37,12 @@ pub const Generator = struct {
     };
 
     /// `history` needs one more place than the context has.
-    pub fn init(target: *Session, draft: ?Draft, history: []Token) Generator {
+    pub fn init(target: *Session, draft: ?Draft, lookup: u32, history: []Token) Generator {
         std.debug.assert(history.len > target.context);
         if (draft) |d| std.debug.assert(d.proposals <= max_proposals and
             d.proposals < target.score_rows and d.session.context >= target.context);
-        return .{ .target = target, .draft = draft, .history = history };
+        std.debug.assert(lookup <= max_proposals and lookup < target.score_rows);
+        return .{ .target = target, .draft = draft, .lookup = lookup, .history = history };
     }
 
     /// Processes the prompt and returns the first new token.
@@ -58,7 +64,9 @@ pub const Generator = struct {
     pub fn next(g: *Generator) error{Interrupted}![]const Token {
         const begin = g.len;
         std.debug.assert(g.target.position + 1 == begin);
-        const count = if (g.draft) |d| try g.propose(d) else 0;
+        // A repeat costs nothing to find, so the draft model only runs without one.
+        const repeats = g.proposeRepeat();
+        const count = if (repeats > 0) repeats else if (g.draft) |d| try g.propose(d) else 0;
         const vocabulary = g.target.model.settings.vocabulary;
         // The proposals already follow the last token in `history`.
         const scores = if (count == 0)
@@ -73,8 +81,13 @@ pub const Generator = struct {
         };
         g.len = begin + kept;
         g.append(last);
-        g.proposed += count;
-        g.accepted += kept;
+        if (repeats > 0) {
+            g.repeats_proposed += count;
+            g.repeats_accepted += kept;
+        } else {
+            g.proposed += count;
+            g.accepted += kept;
+        }
         // Forgetting tokens only needs a lower position. The cache is overwritten later.
         g.target.position = @intCast(g.len - 1);
         if (g.draft) |d| d.session.position = @min(d.session.position, g.target.position);
@@ -86,10 +99,24 @@ pub const Generator = struct {
         g.len += 1;
     }
 
+    /// The number of tokens that fit in the context after the last one.
+    fn room(g: *const Generator) usize {
+        return g.target.context - g.target.position - 1;
+    }
+
+    /// Like `propose`, with the tokens that followed the same text earlier.
+    fn proposeRepeat(g: *Generator) usize {
+        const repeat = findRepeat(g.history[0..g.len], g.lookup) orelse return 0;
+        // The longer the repeat, the more likely it is to go on.
+        const count = @min(repeat.length, g.room());
+        // One at a time, because the proposals can overlap the text that they are copied from.
+        for (0..count) |i| g.history[g.len + i] = g.history[repeat.end + i];
+        return count;
+    }
+
     /// Writes proposals behind the tokens in `history`, and returns their number.
     fn propose(g: *Generator, d: Draft) error{Interrupted}!usize {
-        const room = g.target.context - g.target.position - 1;
-        const limit = @min(d.proposals, room);
+        const limit = @min(d.proposals, g.room());
         var count: usize = 0;
         while (count < limit) : (count += 1) {
             const end = g.len + count;
@@ -101,6 +128,32 @@ pub const Generator = struct {
         return count;
     }
 };
+
+/// Shorter repeats are mostly chance.
+const min_repeat = 3;
+
+const Repeat = struct {
+    /// The place after the earlier occurrence.
+    end: usize,
+    length: usize,
+};
+
+/// Finds the longest earlier occurrence of the last tokens of `text`, and the latest of these if
+/// several are equally long. Tokens beyond `max_length` are not compared.
+fn findRepeat(text: []const Token, max_length: usize) ?Repeat {
+    if (max_length < min_repeat or text.len <= min_repeat) return null;
+    var best: ?Repeat = null;
+    var end = text.len - 1;
+    while (end >= min_repeat) : (end -= 1) {
+        const limit = @min(max_length, end);
+        var length: usize = 0;
+        while (length < limit and text[end - 1 - length] == text[text.len - 1 - length]) length += 1;
+        if (length < min_repeat or (best != null and length <= best.?.length)) continue;
+        best = .{ .end = end, .length = length };
+        if (length == max_length) break;
+    }
+    return best;
+}
 
 /// The softmax of `scores` at `token`, which has the highest score.
 fn probability(scores: []const f32, token: Token) f32 {
@@ -133,6 +186,22 @@ pub fn checkVocabularies(target: *const Model, draft: *const Model, diag: *Diagn
         if (!std.mem.eql(u8, text, other))
             return diag.fail(error.Incompatible, "token {d} is {f} in the draft model and {f} in the model; both need the same vocabulary", .{ index, Diagnostic.quoted(other), Diagnostic.quoted(text) });
     }
+}
+
+test "the longest and latest repeat is found" {
+    const expect = std.testing.expectEqualDeep;
+    try expect(null, findRepeat(&.{}, 8));
+    try expect(null, findRepeat(&.{ 1, 2, 9, 1, 2 }, 8));
+    try expect(null, findRepeat(&.{ 1, 2, 3, 9, 1, 2, 3 }, 0));
+    try expect(Repeat{ .end = 3, .length = 3 }, findRepeat(&.{ 1, 2, 3, 9, 1, 2, 3 }, 8));
+    // The latest of equal ones.
+    try expect(Repeat{ .end = 7, .length = 3 }, findRepeat(&.{ 1, 2, 3, 8, 1, 2, 3, 9, 1, 2, 3 }, 8));
+    // A longer one that is further back, unless the extra length does not count.
+    const text = [_]Token{ 7, 1, 2, 3, 8, 1, 2, 3, 7, 1, 2, 3 };
+    try expect(Repeat{ .end = 4, .length = 4 }, findRepeat(&text, 8));
+    try expect(Repeat{ .end = 8, .length = 3 }, findRepeat(&text, 3));
+    // The occurrences may overlap.
+    try expect(Repeat{ .end = 4, .length = 4 }, findRepeat(&.{ 5, 5, 5, 5, 5 }, 8));
 }
 
 test "probability of the best token" {

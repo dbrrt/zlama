@@ -29,7 +29,9 @@ const usage =
     \\                            only the speed
     \\  --draft-tokens <n>        most tokens to propose at once (default: 4)
     \\  --draft-min-probability <percent>
-    \\                            stop proposing below this probability (default: 0)
+    \\                            stop proposing below this probability (default: 60)
+    \\  --lookup-tokens <n>       most tokens to propose from a repeat in the text; changes only the
+    \\                            speed (default: 8; 0 turns it off)
     \\
     \\bench:
     \\  --prompt-tokens <n>       prompt length (default: 512; 0 skips the test)
