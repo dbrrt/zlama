@@ -91,6 +91,9 @@ count, and check that both report the same measurements in tokens per second.
 
 ### User Story 4 - Use other Qwen3 precisions (Priority: P4)
 
+**Moved** to wave 4 of the [roadmap](../roadmap.md) on 2026-12-22, together with the Q8_0 and F16 parts
+of FR-002. It is kept here as the starting point for that feature.
+
 A developer runs a Qwen3 model stored in Q8_0 or F16, for example a small model for quick tests or
 a more precise file to compare quality.
 

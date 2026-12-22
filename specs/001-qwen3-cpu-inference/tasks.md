@@ -8,7 +8,7 @@
 FR-017 to FR-021, SC-007, SC-008).
 
 **Organization**: grouped by user story. The phases follow the plan's milestones: US1 and US2 cover
-"load" and "correct", US3 covers "measured" and "fast", and US4 covers "more formats".
+"load" and "correct", and US3 covers "measured" and "fast". US4 moved to the roadmap.
 
 ## Format: `[ID] [P?] [Story] Description`
 
@@ -20,10 +20,10 @@ FR-017 to FR-021, SC-007, SC-008).
 
 **Purpose**: a project that builds and runs its tests
 
-- [ ] T001 Create `build.zig` and `build.zig.zon`: executable `zlama`, minimum Zig 0.16.0, `use_llvm = true` for every artifact including tests, a `test` step covering `src/` and `tests/`, and the git commit (with `-dirty`) and CPU features passed in as build options
-- [ ] T002 Create `src/main.zig` with command dispatch, `--help` and `--version` as defined in `contracts/cli.md`
-- [ ] T003 [P] Create `.gitignore` covering `.zig-cache/`, `zig-out/`, `*.gguf` and the llama.cpp checkout and build under `tools/reference/`
-- [ ] T004 [P] Create `README.md` with the project's purpose, supported platform, build command and current status, with no performance claims
+- [X] T001 Create `build.zig` and `build.zig.zon`: executable `zlama`, minimum Zig 0.16.0, `use_llvm = true` for every artifact including tests, a `test` step covering `src/` and `tests/`, and the git commit (with `-dirty`) and CPU features passed in as build options
+- [X] T002 Create `src/main.zig` with command dispatch, `--help` and `--version` as defined in `contracts/cli.md`
+- [X] T003 [P] Create `.gitignore` covering `.zig-cache/`, `zig-out/`, `*.gguf` and the llama.cpp checkout and build under `tools/reference/`
+- [X] T004 [P] Create `README.md` with the project's purpose, supported platform, build command and current status, with no performance claims
 
 **Checkpoint**: `zig build` and `zig build test` succeed.
 
@@ -35,12 +35,12 @@ FR-017 to FR-021, SC-007, SC-008).
 
 **⚠️ CRITICAL**: no user story can start before this phase is complete
 
-- [ ] T005 Implement option parsing and the exit codes from `contracts/cli.md` in `src/cli/args.zig`, with unit tests for missing, repeated, conflicting and out-of-range options
-- [ ] T006 Implement read-only file mapping and GGUF parsing in `src/gguf.zig`, with runtime safety on in every build mode. Enforce `data-model.md` `Model file.magic, version`, `Model file.metadata count, tensor count`, `Model file.metadata`, `Model file.tensors` and `Model file.alignment`
-- [ ] T007 [P] Define the F32, F16, Q8_0, Q4_K and Q6_K block layouts in `src/kernels/formats.zig`, with compile-time size checks against `data-model.md` `Weights.Formats` and scalar decoding of one block of each
-- [ ] T008 Implement damaged-file tests in `tests/gguf_damaged.zig`: build a small valid GGUF in memory, derive at least 50 damaged variants (truncation, oversized counts and lengths, bad offsets, overflow, duplicates), and require an error for each with no crash (SC-008)
-- [ ] T009 Implement `src/model.zig`: read the settings, find the tensors, and enforce `data-model.md` `Model settings.layers`, `Model settings.width`, `Model settings.feed-forward width`, `Model settings.heads, key/value heads`, `Model settings.head size`, `Model settings.position base`, `Model settings.norm epsilon`, `Model settings.context limit` and `Model settings.vocabulary`, along with the architecture, position scaling, shape and row-length rules there. Reuse `token_embd` when `output` is absent, and name any unsupported item in the error (FR-005)
-- [ ] T010 [P] Implement `tools/reference/build.sh`: fetch llama.cpp at the commit in `research.md` R1 into an ignored folder, check the commit hash, and build it with the flags from R1. Record the pin in `tools/reference/PIN`
+- [X] T005 Implement option parsing and the exit codes from `contracts/cli.md` in `src/cli/args.zig`, with unit tests for missing, repeated, conflicting and out-of-range options
+- [X] T006 Implement read-only file mapping and GGUF parsing in `src/gguf.zig`, with runtime safety on in every build mode. Enforce `data-model.md` `Model file.magic, version`, `Model file.metadata count, tensor count`, `Model file.metadata`, `Model file.tensors` and `Model file.alignment`
+- [X] T007 [P] Define the F32, F16, Q8_0, Q4_K and Q6_K block layouts in `src/kernels/formats.zig`, with compile-time size checks against `data-model.md` `Weights.Formats` and scalar decoding of one block of each
+- [X] T008 Implement damaged-file tests in `tests/gguf_damaged.zig`: build a small valid GGUF in memory, derive at least 50 damaged variants (truncation, oversized counts and lengths, bad offsets, overflow, duplicates), and require an error for each with no crash (SC-008)
+- [X] T009 Implement `src/model.zig`: read the settings, find the tensors, and enforce `data-model.md` `Model settings.layers`, `Model settings.width`, `Model settings.feed-forward width`, `Model settings.heads, key/value heads`, `Model settings.head size`, `Model settings.position base`, `Model settings.norm epsilon`, `Model settings.context limit` and `Model settings.vocabulary`, along with the architecture, position scaling, shape and row-length rules there. Reuse `token_embd` when `output` is absent, and name any unsupported item in the error (FR-005)
+- [X] T010 [P] Implement `tools/reference/build.sh`: fetch llama.cpp at the commit in `research.md` R1 into an ignored folder, check the commit hash, and build it with the flags from R1. Record the pin in `tools/reference/PIN`
 
 **Checkpoint**: the target model's settings and tensors load, and damaged files are rejected.
 
@@ -134,18 +134,10 @@ the differential tests, and passes `zlama verify`.
 
 ---
 
-## Phase 6: User Story 4 - Use other Qwen3 precisions (Priority: P4)
+## Phase 6: User Story 4 - Use other Qwen3 precisions (Priority: P4), moved
 
-**Goal**: Qwen3 models in Q8_0 and F16 work and are verified
-
-**Independent Test**: `quickstart.md` step 6
-
-- [ ] T045 [P] [US4] Write `tools/fetch_test_models.sh`, which downloads the two 0.6B models from `research.md` R11 to a folder outside the repository and checks recorded SHA-256 values. Ask the user before the first download (about 2.1 GB)
-- [ ] T046 [US4] Add scalar Q8_0 activation quantisation, Q8_0 × Q8_0 and F16 dot products in `src/kernels/scalar.zig`, matching `research.md` R4, and accept both formats in `src/model.zig`
-- [ ] T047 [US4] Generate and commit `tests/reference/qwen3-0.6b-q8_0.jsonl` and `tests/reference/qwen3-0.6b-f16.jsonl`, and pass `zlama verify --scalar` with both
-- [ ] T048 [US4] Add SIMD versions for Q8_0 and F16 in `src/kernels/x86.zig`, extend `tests/kernels_diff.zig`, and pass `zlama verify` with both models
-
-**Checkpoint**: all four user stories work.
+T045 to T048 (Q8_0 and F16) moved to wave 4 of the [roadmap](../roadmap.md), where they are planned
+together with Q5_K. They are not part of this feature any more, and their numbers are not reused.
 
 ---
 
@@ -163,7 +155,7 @@ the differential tests, and passes `zlama verify`.
 ### Phase Dependencies
 
 ```text
-Setup → Foundational → US1 → US2 → US3 → US4 → Polish
+Setup → Foundational → US1 → US2 → US3 → Polish
 ```
 
 ### User Story Dependencies
@@ -172,7 +164,6 @@ Setup → Foundational → US1 → US2 → US3 → US4 → Polish
 - **US2** needs US1's token loop. T023 and T024 can start after T010.
 - **US3**: measuring (T031, T032) needs only US1. Optimising (T037 to T044) must wait for US2,
   because of principle II.
-- **US4**: T045 to T047 need only US2. T048 needs T038.
 
 ### Within the Phases
 
@@ -209,7 +200,7 @@ directly, since unverified output is not a base to build on.
 2. Phase 4: output is known to be correct.
 3. Phase 5, measuring: the real gap to llama.cpp is known.
 4. Phase 5, optimising: the gap is closed, one measured change at a time.
-5. Phases 6 and 7: more formats, then a final check.
+5. Phase 7: a final check.
 
 ## Notes
 
