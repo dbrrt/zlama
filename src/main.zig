@@ -64,10 +64,15 @@ fn run(init: std.process.Init) !args.ExitCode {
             if (diag.message().len > 0) std.debug.print("error: {s}\n", .{diag.message()});
             return code;
         },
-        inline .bench, .verify => |options, name| {
+        .bench => |options| {
+            const code = try withModel(init, options, &diag, zlama.bench.run);
+            if (diag.message().len > 0) std.debug.print("error: {s}\n", .{diag.message()});
+            return code;
+        },
+        .verify => |options| {
             const code = try withModel(init, options, &diag, notImplemented);
             if (code != .success) std.debug.print("error: {s}\n", .{diag.message()});
-            std.debug.print("error: '{t}' is not implemented yet\n", .{name});
+            std.debug.print("error: 'verify' is not implemented yet\n", .{});
             return .failure;
         },
     }
@@ -94,7 +99,9 @@ fn withModel(init: std.process.Init, options: anytype, diag: *Diagnostic, comman
         "model: {d} layers, width {d}, {d} heads ({d} key/value), {d} tokens, {d} tensors, {d:.2} GiB\n\n",
         .{ s.layers, s.width, s.heads, s.kv_heads, s.vocabulary, model.file.tensors.count(), zlama.session.gib(model.weightBytes()) },
     );
-    return command(init.io, init.gpa, options, &model, diag) catch |err| switch (err) {
+    // Not every command can fail in all the ways that are handled here.
+    const result: anyerror!args.ExitCode = command(init.io, init.gpa, options, &model, diag);
+    return result catch |err| switch (err) {
         error.MalformedModel, error.UnsupportedModel, error.OutOfMemory => |e| modelError(e, diag),
         else => return err,
     };
