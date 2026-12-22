@@ -92,7 +92,10 @@ FR-017 to FR-021, SC-007, SC-008).
 - [X] T027 [US2] Verify tokenisation of every prompt against the reference data, and fix differences in `src/tokenizer.zig` (SC-001)
 - [X] T028 [US2] Run `zlama verify --scalar` on the target model over all prompts, split with `--only` across processes. Trace each mismatch to its cause and fix it in `src/forward.zig` or `src/kernels/scalar.zig` (SC-002)
 - [X] T029 [US2] Set `near_tie_tolerance` from the score differences measured in T028, and explain the value in `tests/reference/README.md`. The tolerance must not hide an unexplained mismatch
-- [ ] T030 [US2] Introduce a deliberate error in a local copy of `src/kernels/scalar.zig`, confirm that `verify` fails and names the position, and restore the file
+- [X] T030 [US2] Introduce a deliberate error in a local copy of `src/kernels/scalar.zig`, confirm that `verify` fails and names the position, and restore the file
+  (`dotQ4K` left out the last of every 256 values: 7 mismatches in `en-facts-01`, the first at position 9, and a score
+  difference of 2.470 with a limit of 0.410. `--scalar` does not pack weights, so `verify` never runs the scalar
+  versions of the packed products; only `tests/kernels_diff.zig` checks those)
 
 **Checkpoint**: scalar output is verified. Optimisation may start (constitution, principle II).
 
