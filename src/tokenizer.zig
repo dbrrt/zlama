@@ -1,4 +1,4 @@
-//! Converts text to tokens and back: byte-level BPE with the `qwen2` splitting rules.
+//! Converts text to tokens and back: byte-level BPE with the `qwen2` or `tekken` splitting rules.
 //!
 //! The behaviour follows llama.cpp, which is the reference, including for invalid UTF-8.
 
@@ -21,6 +21,9 @@ const Kind = enum(u8) {
     byte = 6,
 };
 
+/// How text is split into words, named as in GGUF files.
+pub const Rules = enum { qwen2, tekken };
+
 /// Tokens that end the output, besides the one named in the metadata.
 const end_texts = [_][]const u8{
     "<|im_end|>", "<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>",
@@ -37,6 +40,9 @@ pub const Tokenizer = struct {
     /// Tokens found by searching the text before it is split, longest first.
     special: []const Token,
     byte_tokens: [256]Token,
+    rules: Rules,
+    /// Ordinary tokens by the bytes they stand for. Only filled if `rules` needs it.
+    by_text: std.StringHashMapUnmanaged(Token),
     merges: std.AutoHashMapUnmanaged([2]Token, Merge),
     end_tokens: []const Token,
     /// Placed before every prompt if set.
@@ -47,17 +53,12 @@ pub const Tokenizer = struct {
     pub fn init(gpa: Allocator, file: *const gguf.Gguf, diag: *Diagnostic) gguf.ParseError!Tokenizer {
         @setRuntimeSafety(true);
         const meta = file.metadata;
-        for ([_][2][]const u8{
-            .{ "tokenizer.ggml.model", "gpt2" },
-            .{ "tokenizer.ggml.pre", "qwen2" },
-        }) |required| {
-            const value = meta.get(required[0]) orelse
-                return diag.fail(error.MalformedModel, "metadata '{s}' is missing", .{required[0]});
-            if (value != .string)
-                return diag.fail(error.MalformedModel, "metadata '{s}' has the wrong type", .{required[0]});
-            if (!std.mem.eql(u8, value.string, required[1]))
-                return diag.fail(error.UnsupportedModel, "tokeniser {f} is not supported ('{s}' must be '{s}')", .{ quoted(value.string), required[0], required[1] });
-        }
+        const kind_name = try string(meta, "tokenizer.ggml.model", diag);
+        if (!std.mem.eql(u8, kind_name, "gpt2"))
+            return diag.fail(error.UnsupportedModel, "tokeniser {f} is not supported; only 'gpt2' is", .{quoted(kind_name)});
+        const rules_name = try string(meta, "tokenizer.ggml.pre", diag);
+        const rules = std.meta.stringToEnum(Rules, rules_name) orelse
+            return diag.fail(error.UnsupportedModel, "text splitting rules {f} are not supported; only 'qwen2' and 'tekken' are", .{quoted(rules_name)});
         if (flag(meta, "tokenizer.ggml.add_eos_token"))
             return diag.fail(error.UnsupportedModel, "models that add an end token to the prompt are not supported", .{});
 
@@ -81,10 +82,8 @@ pub const Tokenizer = struct {
 
         const texts = try allocator.alloc([]const u8, count);
         const kinds = try allocator.alloc(Kind, count);
-        // Only needed while loading.
         var by_text: std.StringHashMapUnmanaged(Token) = .empty;
-        defer by_text.deinit(gpa);
-        try by_text.ensureTotalCapacity(gpa, @intCast(count));
+        try by_text.ensureTotalCapacity(allocator, @intCast(count));
 
         var special: std.ArrayList(Token) = .empty;
         var end_tokens: std.ArrayList(Token) = .empty;
@@ -124,7 +123,11 @@ pub const Tokenizer = struct {
             try end_tokens.append(allocator, end);
         _ = try tokenId(meta, "tokenizer.ggml.padding_token_id", count, diag);
         const start = try tokenId(meta, "tokenizer.ggml.bos_token_id", count, diag);
-        const adds_start = flag(meta, "tokenizer.ggml.add_bos_token");
+        // The reference adds a start token for `tekken` unless the file says otherwise.
+        const adds_start = if (meta.contains("tokenizer.ggml.add_bos_token"))
+            flag(meta, "tokenizer.ggml.add_bos_token")
+        else
+            rules == .tekken;
         if (adds_start and start == null)
             return diag.fail(error.MalformedModel, "metadata 'tokenizer.ggml.bos_token_id' is missing", .{});
 
@@ -162,6 +165,8 @@ pub const Tokenizer = struct {
             .kinds = kinds,
             .special = special.items,
             .byte_tokens = byte_tokens,
+            .rules = rules,
+            .by_text = by_text,
             .merges = merges,
             .end_tokens = end_tokens.items,
             .start_token = if (adds_start) start else null,
@@ -242,12 +247,20 @@ pub const Tokenizer = struct {
             .text => |part| {
                 const chars = try decodeUtf8(gpa, part);
                 defer gpa.free(chars);
-                var splitter: Splitter = .{ .chars = chars };
+                var splitter: Splitter = .{ .chars = chars, .rules = t.rules };
                 while (splitter.next()) |word| try words.encode(word);
             },
         };
     }
 };
+
+fn string(meta: anytype, key: []const u8, diag: *Diagnostic) gguf.ParseError![]const u8 {
+    const value = meta.get(key) orelse
+        return diag.fail(error.MalformedModel, "metadata '{s}' is missing", .{key});
+    if (value != .string)
+        return diag.fail(error.MalformedModel, "metadata '{s}' has the wrong type", .{key});
+    return value.string;
+}
 
 fn flag(meta: anytype, key: []const u8) bool {
     const value = meta.get(key) orelse return false;
@@ -369,12 +382,13 @@ fn decodeUtf8(gpa: Allocator, text: []const u8) Allocator.Error![]u21 {
     return chars.toOwnedSlice(gpa);
 }
 
-const Class = enum { letter, number, whitespace, other, end };
+const Class = enum { letter, number, whitespace, mark, other, end };
 
 fn classify(char: u21) Class {
     if (inTable(&tables.letters, char)) return .letter;
     if (inTable(&tables.numbers, char)) return .number;
     if (inTable(&tables.whitespace, char)) return .whitespace;
+    if (inTable(&tables.marks, char)) return .mark;
     return .other;
 }
 
@@ -388,12 +402,19 @@ fn inTable(table: []const tables.Range, char: u21) bool {
     return std.sort.binarySearch(tables.Range, table, char, order) != null;
 }
 
-/// Splits text into the words that BPE works on, by the rules of this expression:
+/// Splits text into the words that BPE works on. For `qwen2`, the rules are:
 ///
 ///     (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N}
 ///     | ?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+///
+/// For `tekken`, words also end where lower case changes to upper case. The reference looks only at
+/// the case of ASCII letters, so U is a letter or mark outside a-z, and W is one outside A-Z:
+///
+///     [^\r\n\p{L}\p{N}]?U*W+ | [^\r\n\p{L}\p{N}]?U+W* | \p{N}
+///     | ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+
 const Splitter = struct {
     chars: []const u21,
+    rules: Rules,
     pos: usize = 0,
 
     fn class(s: Splitter, pos: usize) Class {
@@ -404,6 +425,13 @@ const Splitter = struct {
         return pos < s.chars.len and (s.chars[pos] == '\r' or s.chars[pos] == '\n');
     }
 
+    fn isSymbol(s: Splitter, pos: usize) bool {
+        return switch (s.class(pos)) {
+            .other, .mark => true,
+            else => false,
+        };
+    }
+
     fn next(s: *Splitter) ?[]const u21 {
         if (s.pos == s.chars.len) return null;
         const start = s.pos;
@@ -412,26 +440,16 @@ const Splitter = struct {
     }
 
     fn wordEnd(s: Splitter, start: usize) usize {
-        if (s.contraction(start)) |len| return start + len;
-
-        // Letters, with at most one other character before them.
-        const first = s.class(start);
-        if (first != .number and !s.isNewline(start) and
-            (first == .letter or s.class(start + 1) == .letter))
-        {
-            var end = start + 1;
-            while (s.class(end) == .letter) end += 1;
-            return end;
-        }
-
-        if (first == .number) return start + 1;
+        if (s.letters(start)) |end| return end;
+        if (s.class(start) == .number) return start + 1;
 
         // Symbols, with at most one space before them, and any newlines after them.
         const symbols = start + @intFromBool(s.chars[start] == ' ');
-        if (s.class(symbols) == .other) {
+        if (s.isSymbol(symbols)) {
             var end = symbols;
-            while (s.class(end) == .other) end += 1;
-            while (s.isNewline(end)) end += 1;
+            while (s.isSymbol(end)) end += 1;
+            while (s.isNewline(end) or
+                (s.rules == .tekken and end < s.chars.len and s.chars[end] == '/')) end += 1;
             return end;
         }
 
@@ -446,6 +464,59 @@ const Splitter = struct {
         // Before a word, leave the last space for that word.
         if (end - start > 1 and end < s.chars.len) return end - 1;
         return end;
+    }
+
+    /// A word of letters, with at most one other character before them.
+    fn letters(s: Splitter, start: usize) ?usize {
+        const first = s.class(start);
+        const allows_prefix = first != .number and first != .letter and !s.isNewline(start);
+        switch (s.rules) {
+            .qwen2 => {
+                if (s.contraction(start)) |len| return start + len;
+                if (first != .letter and !(allows_prefix and s.class(start + 1) == .letter)) return null;
+                var end = start + 1;
+                while (s.class(end) == .letter) end += 1;
+                return end;
+            },
+            .tekken => {
+                // A mark can be the character before the letters, or belong to them.
+                if (allows_prefix) if (s.upperThenLower(start + 1)) |end| return end;
+                if (s.upperThenLower(start)) |end| return end;
+                const from = start + @intFromBool(allows_prefix and s.isUpper(start + 1));
+                var end = from;
+                while (s.isUpper(end)) end += 1;
+                return if (end > from) end else null;
+            },
+        }
+    }
+
+    /// Matches U*W+ at `start`.
+    fn upperThenLower(s: Splitter, start: usize) ?usize {
+        var upper = start;
+        while (s.isUpper(upper)) upper += 1;
+        var end = upper;
+        while (s.isLower(end)) end += 1;
+        if (end > upper) return end;
+        // W+ needs a character, so U* gives back characters up to the last one that fits both.
+        while (upper > start) : (upper -= 1) {
+            if (s.isLower(upper - 1)) return upper;
+        }
+        return null;
+    }
+
+    fn isUpper(s: Splitter, pos: usize) bool {
+        return s.isLetterOrMark(pos) and !(s.chars[pos] >= 'a' and s.chars[pos] <= 'z');
+    }
+
+    fn isLower(s: Splitter, pos: usize) bool {
+        return s.isLetterOrMark(pos) and !(s.chars[pos] >= 'A' and s.chars[pos] <= 'Z');
+    }
+
+    fn isLetterOrMark(s: Splitter, pos: usize) bool {
+        return switch (s.class(pos)) {
+            .letter, .mark => true,
+            else => false,
+        };
     }
 
     fn contraction(s: Splitter, start: usize) ?usize {
@@ -468,6 +539,7 @@ const WordEncoder = struct {
     out: *std.ArrayList(Token),
     parts: std.ArrayList(Part) = .empty,
     queue: Queue = .empty,
+    bytes: std.ArrayList(u8) = .empty,
 
     const none = std.math.maxInt(u32);
     const Part = struct {
@@ -494,21 +566,28 @@ const WordEncoder = struct {
     fn deinit(w: *WordEncoder) void {
         w.parts.deinit(w.gpa);
         w.queue.deinit(w.gpa);
+        w.bytes.deinit(w.gpa);
     }
 
     fn encode(w: *WordEncoder, word: []const u21) Allocator.Error!void {
         w.parts.clearRetainingCapacity();
         w.queue.clearRetainingCapacity();
+        w.bytes.clearRetainingCapacity();
         for (word) |char| {
             var buffer: [4]u8 = undefined;
-            for (encodeChar(char, &buffer)) |byte| {
-                const index: u32 = @intCast(w.parts.items.len);
-                try w.parts.append(w.gpa, .{
-                    .token = w.tokenizer.byte_tokens[byte],
-                    .prev = if (index == 0) none else index - 1,
-                    .next = index + 1,
-                });
-            }
+            try w.bytes.appendSlice(w.gpa, encodeChar(char, &buffer));
+        }
+        // With these rules, a word that is itself a token is not built from merges.
+        if (w.tokenizer.rules == .tekken) {
+            if (w.tokenizer.by_text.get(w.bytes.items)) |token| return w.out.append(w.gpa, token);
+        }
+        for (w.bytes.items) |byte| {
+            const index: u32 = @intCast(w.parts.items.len);
+            try w.parts.append(w.gpa, .{
+                .token = w.tokenizer.byte_tokens[byte],
+                .prev = if (index == 0) none else index - 1,
+                .next = index + 1,
+            });
         }
         const parts = w.parts.items;
         parts[parts.len - 1].next = none;
@@ -596,11 +675,11 @@ pub const TextStream = struct {
     }
 };
 
-fn expectWords(text: []const u8, expected: []const []const u8) !void {
+fn expectWords(rules: Rules, text: []const u8, expected: []const []const u8) !void {
     const gpa = std.testing.allocator;
     const chars = try decodeUtf8(gpa, text);
     defer gpa.free(chars);
-    var splitter: Splitter = .{ .chars = chars };
+    var splitter: Splitter = .{ .chars = chars, .rules = rules };
     for (expected) |word| {
         var bytes: std.ArrayList(u8) = .empty;
         defer bytes.deinit(gpa);
@@ -613,26 +692,42 @@ fn expectWords(text: []const u8, expected: []const []const u8) !void {
 }
 
 test "splitting" {
-    try expectWords("", &.{});
-    try expectWords("Hello world", &.{ "Hello", " world" });
+    try expectWords(.qwen2, "", &.{});
+    try expectWords(.qwen2, "Hello world", &.{ "Hello", " world" });
     // Contractions, in any case, but only after an apostrophe
-    try expectWords("I'll we'RE it's 'tis", &.{ "I", "'ll", " we", "'RE", " it", "'s", " '", "tis" });
-    try expectWords("'", &.{"'"});
+    try expectWords(.qwen2, "I'll we'RE it's 'tis", &.{ "I", "'ll", " we", "'RE", " it", "'s", " '", "tis" });
+    try expectWords(.qwen2, "'", &.{"'"});
     // Digits are single
-    try expectWords("a1234 5", &.{ "a", "1", "2", "3", "4", " ", "5" });
+    try expectWords(.qwen2, "a1234 5", &.{ "a", "1", "2", "3", "4", " ", "5" });
     // Whitespace runs leave one space for the next word
-    try expectWords("a   b", &.{ "a", "  ", " b" });
-    try expectWords("a \n\n  b", &.{ "a", " \n\n", " ", " b" });
-    try expectWords("a  ", &.{ "a", "  " });
+    try expectWords(.qwen2, "a   b", &.{ "a", "  ", " b" });
+    try expectWords(.qwen2, "a \n\n  b", &.{ "a", " \n\n", " ", " b" });
+    try expectWords(.qwen2, "a  ", &.{ "a", "  " });
     // Symbols take a space before them and newlines after them
-    try expectWords("x += 1;\n\n}", &.{ "x", " +=", " ", "1", ";\n\n", "}" });
-    try expectWords("(foo)", &.{ "(foo", ")" });
+    try expectWords(.qwen2, "x += 1;\n\n}", &.{ "x", " +=", " ", "1", ";\n\n", "}" });
+    try expectWords(.qwen2, "(foo)", &.{ "(foo", ")" });
     // Several languages, and emoji
-    try expectWords("Zürich est là", &.{ "Zürich", " est", " là" });
-    try expectWords("你好,世界", &.{ "你好", ",世界" });
-    try expectWords("ok 👍🏽!", &.{ "ok", " 👍🏽!" });
+    try expectWords(.qwen2, "Zürich est là", &.{ "Zürich", " est", " là" });
+    try expectWords(.qwen2, "你好,世界", &.{ "你好", ",世界" });
+    try expectWords(.qwen2, "ok 👍🏽!", &.{ "ok", " 👍🏽!" });
     // Invalid bytes
-    try expectWords("a\xFFb\xE2\x82", &.{ "a", "\u{FFFD}b", "\u{FFFD}\u{FFFD}" });
+    try expectWords(.qwen2, "a\xFFb\xE2\x82", &.{ "a", "\u{FFFD}b", "\u{FFFD}\u{FFFD}" });
+}
+
+test "splitting by case" {
+    try expectWords(.tekken, "helloWorld HTTPServer", &.{ "hello", "World", " HTTPServer" });
+    try expectWords(.tekken, "ABC abC", &.{ "ABC", " ab", "C" });
+    // No contractions
+    try expectWords(.tekken, "it's I'LL", &.{ "it", "'s", " I", "'LL" });
+    try expectWords(.tekken, "a12 3", &.{ "a", "1", "2", " ", "3" });
+    // A letter outside ASCII fits both cases
+    try expectWords(.tekken, "ÉCOLE École écoleX", &.{ "É", "COLE", " École", " école", "X" });
+    try expectWords(.tekken, "你好Ab", &.{"你好Ab"});
+    // Slashes and newlines after symbols
+    try expectWords(.tekken, "x;\n/\n/y", &.{ "x", ";\n/\n/", "y" });
+    // Marks belong to words
+    try expectWords(.tekken, "हिन्दी e\u{301}a", &.{ "हिन्दी", " e\u{301}a" });
+    try expectWords(.tekken, "a   b \n c  ", &.{ "a", "  ", " b", " \n", " c", "  " });
 }
 
 test "byte alphabet" {

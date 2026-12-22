@@ -33,6 +33,8 @@ pub const File = struct {
     /// The real counts are used if null.
     metadata_count: ?u64 = null,
     tensor_count: ?u64 = null,
+    /// Fills the tensors with random F32 values from this seed. They are zero if null.
+    seed: ?u64 = null,
 
     pub fn write(f: File, gpa: Allocator) ![]align(32) u8 {
         var out: std.array_list.Aligned(u8, .@"32") = .empty;
@@ -77,9 +79,14 @@ pub const File = struct {
             try int(gpa, &out, u64, t.offset orelse next);
             next = std.mem.alignForward(u64, next + t.size, 32);
         }
+        var prng: std.Random.DefaultPrng = .init(f.seed orelse 0);
         for (f.tensors) |t| {
             try out.appendNTimes(gpa, 0, std.mem.alignForward(usize, out.items.len, 32) - out.items.len);
-            try out.appendNTimes(gpa, 0, t.size);
+            if (f.seed == null) {
+                try out.appendNTimes(gpa, 0, t.size);
+            } else for (0..t.size / 4) |_| {
+                try int(gpa, &out, u32, @bitCast(prng.random().floatNorm(f32)));
+            }
         }
         return out.toOwnedSlice(gpa);
     }

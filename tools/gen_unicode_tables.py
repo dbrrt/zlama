@@ -14,6 +14,7 @@ TARGET = ROOT / "src/unicode_tables.zig"
 
 NUMBER = 0x0002
 LETTER = 0x0004
+MARK = 0x0010
 
 
 def section(text, name):
@@ -57,6 +58,7 @@ def main():
     tables = {
         "letters": with_flag(LETTER),
         "numbers": with_flag(NUMBER),
+        "marks": with_flag(MARK),
         "whitespace": merge((int(c, 16), int(c, 16)) for c in spaces),
     }
 

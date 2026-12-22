@@ -19,7 +19,7 @@ const usage =
     \\generate:
     \\  -p, --prompt <text>       prompt text
     \\  -f, --file <file>         read the prompt from a file; - means standard input
-    \\  --chat                    send the prompt as a user message in the Qwen3 chat format
+    \\  --chat                    send the prompt as a user message in the model's chat format
     \\  --system <text>           system message; requires --chat
     \\  -n, --max-tokens <n>      stop after this many tokens
     \\  -c, --context <n>         context size in tokens (default: 4096, or the model's limit)
@@ -64,10 +64,19 @@ fn run(init: std.process.Init) !args.ExitCode {
             if (diag.message().len > 0) std.debug.print("error: {s}\n", .{diag.message()});
             return code;
         },
-        inline .bench, .verify => |options, name| {
+        .verify => |options| {
+            if (zlama.verify.modelIsMissing(init.io, options.model)) {
+                std.debug.print("skipped: the model file {f} is missing\n", .{Diagnostic.quoted(options.model)});
+                return .skipped;
+            }
+            const code = try withModel(init, options, &diag, zlama.verify.run);
+            if (diag.message().len > 0) std.debug.print("error: {s}\n", .{diag.message()});
+            return code;
+        },
+        .bench => |options| {
             const code = try withModel(init, options, &diag, notImplemented);
             if (code != .success) std.debug.print("error: {s}\n", .{diag.message()});
-            std.debug.print("error: '{t}' is not implemented yet\n", .{name});
+            std.debug.print("error: 'bench' is not implemented yet\n", .{});
             return .failure;
         },
     }

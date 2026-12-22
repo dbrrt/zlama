@@ -148,6 +148,8 @@ pub const Tensor = struct {
 };
 
 pub const Gguf = struct {
+    /// The whole file.
+    bytes: []const u8,
     arena: std.heap.ArenaAllocator,
     metadata: std.StringHashMapUnmanaged(Value),
     tensors: std.StringArrayHashMapUnmanaged(Tensor),
@@ -228,7 +230,7 @@ pub const Gguf = struct {
             tensor.data = rest[0..@intCast(size)];
         }
 
-        return .{ .arena = arena, .metadata = metadata, .tensors = tensors };
+        return .{ .bytes = bytes, .arena = arena, .metadata = metadata, .tensors = tensors };
     }
 
     pub fn deinit(g: *Gguf) void {
