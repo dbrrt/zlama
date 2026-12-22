@@ -54,20 +54,20 @@ FR-017 to FR-021, SC-007, SC-008).
 
 ### Tests for User Story 1
 
-- [ ] T011 [P] [US1] Write tokeniser tests in `src/tokenizer.zig`: contractions, digits, whitespace runs, several languages, emoji, invalid UTF-8, special tokens on and off, and characters split across tokens
-- [ ] T012 [P] [US1] Write the no-allocation test in `tests/no_alloc.zig`: a tiny generated model, a session created normally, then prompt processing and generation with an allocator that fails if called, and a check that memory mappings do not grow (SC-007)
+- [X] T011 [P] [US1] Write tokeniser tests in `src/tokenizer.zig`: contractions, digits, whitespace runs, several languages, emoji, invalid UTF-8, special tokens on and off, and characters split across tokens
+- [X] T012 [P] [US1] Write the no-allocation test in `tests/no_alloc.zig`: a tiny generated model, a session created normally, then prompt processing and generation with an allocator that fails if called, and a check that memory mappings do not grow (SC-007)
 
 ### Implementation for User Story 1
 
-- [ ] T013 [US1] Write `tools/gen_unicode_tables.py`, which reads the pinned llama.cpp source from T010 and writes letter, number and whitespace range tables to `src/unicode_tables.zig`; commit the output
-- [ ] T014 [US1] Implement `src/tokenizer.zig`: `qwen2` splitting, byte-level BPE, special-token handling, and streaming decode that holds back incomplete characters. Enforce the `data-model.md` `Tokeniser` rules, and accept only the tokeniser named in `research.md` R8
-- [ ] T015 [P] [US1] Implement the Qwen3 single-message format in `src/chat.zig`, with an optional system message and user text kept free of special tokens (FR-009, FR-010). Test it against text rendered from the template in the target model
-- [ ] T016 [P] [US1] Implement the scalar operations in `src/kernels/scalar.zig`: Q8_K activation quantisation as in `research.md` R4, dot products for F32, Q4_K × Q8_K and Q6_K × Q8_K, row decoding, RMS norm, rotary position encoding, softmax, SiLU and F16 conversion. Add unit tests with hand-checked values
-- [ ] T017 [US1] Create `src/kernels/kernels.zig` as the single point through which the model code reaches the kernels, offering only the scalar set for now
-- [ ] T018 [US1] Implement `src/session.zig`: size and reserve all memory at creation, touch it, and enforce `data-model.md` `Session.context size`, `Session.batch size`, `Session.key/value cache`, `Session.scratch memory` and `Session.position` and the session states. Report oversized prompts and failed reservations before generation (FR-015)
-- [ ] T019 [US1] Implement the Qwen3 layers in `src/forward.zig`, single-threaded: attention with query and key norms, grouped key/value heads and the F16 cache, the gated feed-forward step, and the output scores
-- [ ] T020 [US1] Implement `src/cli/generate.zig` per `contracts/cli.md`: prompt from argument, file or standard input, greedy choice, streamed output, all four stop reasons, interrupt handling and statistics on standard error. Accept `--scalar`
-- [ ] T021 [US1] Run `quickstart.md` step 1 with the target model, check that two runs give the same text, and fix what fails
+- [X] T013 [US1] Write `tools/gen_unicode_tables.py`, which reads the pinned llama.cpp source from T010 and writes letter, number and whitespace range tables to `src/unicode_tables.zig`; commit the output
+- [X] T014 [US1] Implement `src/tokenizer.zig`: `qwen2` splitting, byte-level BPE, special-token handling, and streaming decode that holds back incomplete characters. Enforce the `data-model.md` `Tokeniser` rules, and accept only the tokeniser named in `research.md` R8
+- [X] T015 [P] [US1] Implement the Qwen3 single-message format in `src/chat.zig`, with an optional system message and user text kept free of special tokens (FR-009, FR-010). Test it against text rendered from the template in the target model
+- [X] T016 [P] [US1] Implement the scalar operations in `src/kernels/scalar.zig`: Q8_K activation quantisation as in `research.md` R4, dot products for F32, Q4_K × Q8_K and Q6_K × Q8_K, row decoding, RMS norm, rotary position encoding, softmax, SiLU and F16 conversion. Add unit tests with hand-checked values
+- [X] T017 [US1] Create `src/kernels/kernels.zig` as the single point through which the model code reaches the kernels, offering only the scalar set for now
+- [X] T018 [US1] Implement `src/session.zig`: size and reserve all memory at creation, touch it, and enforce `data-model.md` `Session.context size`, `Session.batch size`, `Session.key/value cache`, `Session.scratch memory` and `Session.position` and the session states. Report oversized prompts and failed reservations before generation (FR-015)
+- [X] T019 [US1] Implement the Qwen3 layers in `src/forward.zig`, single-threaded: attention with query and key norms, grouped key/value heads and the F16 cache, the gated feed-forward step, and the output scores
+- [X] T020 [US1] Implement `src/cli/generate.zig` per `contracts/cli.md`: prompt from argument, file or standard input, greedy choice, streamed output, all four stop reasons, interrupt handling and statistics on standard error. Accept `--scalar`
+- [X] T021 [US1] Run `quickstart.md` step 1 with the target model, check that two runs give the same text, and fix what fails
 
 **Checkpoint**: zlama generates coherent text. T011 and T012 pass.
 
@@ -81,14 +81,14 @@ FR-017 to FR-021, SC-007, SC-008).
 
 ### Tests for User Story 2
 
-- [ ] T022 [P] [US2] Write tests in `src/cli/verify.zig` using small made-up reference files: match, mismatch, near-tie on both sides of the tolerance, token outside the listed scores, wrong model hash, and missing model (exit code 77)
+- [X] T022 [P] [US2] Write tests in `src/cli/verify.zig` using small made-up reference files: match, mismatch, near-tie on both sides of the tolerance, token outside the listed scores, wrong model hash, and missing model (exit code 77)
 
 ### Implementation for User Story 2
 
-- [ ] T023 [P] [US2] Write at least 20 prompts with ids in `tests/reference/prompts.jsonl`, covering everything in FR-018
-- [ ] T024 [P] [US2] Implement the C++ tool in `tools/reference/dump.cpp`, and `tools/reference/generate.sh` to run it on all prompts, writing the format in `contracts/reference-data.md`
+- [X] T023 [P] [US2] Write at least 20 prompts with ids in `tests/reference/prompts.jsonl`, covering everything in FR-018
+- [X] T024 [P] [US2] Implement the C++ tool in `tools/reference/dump.cpp`, and `tools/reference/generate.sh` to run it on all prompts, writing the format in `contracts/reference-data.md`
 - [X] T025 [US2] Generate and commit `tests/reference/qwen3-4b-q4_k_m.jsonl` with the tolerance at 0. Run it twice, and with two thread counts, to learn whether the reference agrees with itself; record the result in `tests/reference/README.md`
-- [ ] T026 [US2] Implement `src/cli/verify.zig` with the rules in `contracts/reference-data.md` and the options, output and exit codes in `contracts/cli.md`
+- [X] T026 [US2] Implement `src/cli/verify.zig` with the rules in `contracts/reference-data.md` and the options, output and exit codes in `contracts/cli.md`
 - [X] T027 [US2] Verify tokenisation of every prompt against the reference data, and fix differences in `src/tokenizer.zig` (SC-001)
 - [X] T028 [US2] Run `zlama verify --scalar` on the target model over all prompts, split with `--only` across processes. Trace each mismatch to its cause and fix it in `src/forward.zig` or `src/kernels/scalar.zig` (SC-002)
 - [X] T029 [US2] Set `near_tie_tolerance` from the score differences measured in T028, and explain the value in `tests/reference/README.md`. The tolerance must not hide an unexplained mismatch
@@ -113,20 +113,23 @@ FR-017 to FR-021, SC-007, SC-008).
 
 ### Tests for the optimised code
 
-- [ ] T035 [P] [US3] Write the differential test harness in `tests/kernels_diff.zig`: random and extreme inputs, lengths that are not a multiple of the vector width, exact equality for integer results, and a written tolerance for floating-point results
-- [ ] T036 [P] [US3] Write packing tests in `src/pack.zig`: every value survives packing, for row counts that are and are not multiples of 8, as required by `data-model.md` `Weights.Packed matrix`
+- [X] T035 [P] [US3] Write the differential test harness in `tests/kernels_diff.zig`: random and extreme inputs, lengths that are not a multiple of the vector width, exact equality for integer results, and a written tolerance for floating-point results
+- [X] T036 [P] [US3] Write packing tests in `src/pack.zig`: every value survives packing, for row counts that are and are not multiples of 8, as required by `data-model.md` `Weights.Packed matrix`
 
 ### Making it fast
 
 Each task records before and after results in `specs/001-qwen3-cpu-inference/benchmarks.md`, passes
 the differential tests, and passes `zlama verify`.
 
-- [ ] T037 [US3] Implement `src/threads.zig`: core detection, pinning, atomic chunk claiming, spin then futex sleep, and separate thread counts, following `research.md` R6 and the `data-model.md` `Thread pool` rules. Use it in `src/forward.zig`
-- [ ] T038 [US3] Add AVX2 and AVX-VNNI dot products for Q4_K, Q6_K and F32 and the Q8_K quantiser in `src/kernels/x86.zig`, with the `vpdpbusd` wrapper from `research.md` R5. Select them in `src/kernels/kernels.zig`, keep `--scalar` working, and check CPU support at startup
-- [ ] T039 [US3] Implement packing of Q4_K and Q6_K into 8-row groups in `src/pack.zig`, and release the file pages after each tensor as in `research.md` R3
-- [ ] T040 [US3] Add packed matrix kernels for one activation row (generation) in `src/kernels/x86.zig`, with a scalar version of the same operation in `src/kernels/scalar.zig`
-- [ ] T041 [US3] Add packed matrix kernels for several activation rows (prompt processing) in `src/kernels/x86.zig`, and process prompts in batches of 512 in `src/forward.zig`
-- [ ] T042 [US3] Add SIMD versions of the remaining operations that the profile shows to matter (attention over the F16 cache, softmax, SiLU, RMS norm, rotary encoding) in `src/kernels/x86.zig`
+T037 to T042 are built, tested and verified, but were not measured one by one. `benchmarks.md` holds only
+the result of all of them together.
+
+- [X] T037 [US3] Implement `src/threads.zig`: core detection, pinning, atomic chunk claiming, spin then futex sleep, and separate thread counts, following `research.md` R6 and the `data-model.md` `Thread pool` rules. Use it in `src/forward.zig`
+- [X] T038 [US3] Add AVX2 and AVX-VNNI dot products for Q4_K, Q6_K and F32 and the Q8_K quantiser in `src/kernels/x86.zig`, with the `vpdpbusd` wrapper from `research.md` R5. Select them in `src/kernels/kernels.zig`, keep `--scalar` working, and check CPU support at startup
+- [X] T039 [US3] Implement packing of Q4_K and Q6_K into 8-row groups in `src/pack.zig`, and release the file pages after each tensor as in `research.md` R3
+- [X] T040 [US3] Add packed matrix kernels for one activation row (generation) in `src/kernels/x86.zig`, with a scalar version of the same operation in `src/kernels/scalar.zig`
+- [X] T041 [US3] Add packed matrix kernels for several activation rows (prompt processing) in `src/kernels/x86.zig`, and process prompts in batches of 512 in `src/forward.zig`
+- [X] T042 [US3] Add SIMD versions of the remaining operations that the profile shows to matter (attention over the F16 cache, softmax, SiLU, RMS norm, rotary encoding) in `src/kernels/x86.zig`
 - [ ] T043 [US3] Choose the default thread counts for both phases from a measured sweep, in `src/threads.zig`
 - [ ] T044 [US3] On an idle machine, run `tools/compare_bench.sh` and record SC-003 to SC-006 in `specs/001-qwen3-cpu-inference/benchmarks.md`. If a target is missed, profile again and add tasks; do not change the target
 

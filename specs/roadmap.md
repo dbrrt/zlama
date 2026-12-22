@@ -22,10 +22,10 @@ Q6_K, the formats zlama already reads, so every kernel written for Qwen3 serves 
 
 | Wave | Built | Still open |
 |------|-------|------------|
-| 1, correct output (001) | Yes | The CPU reference data for Qwen3 4B is in an old format that `verify` cannot load, so agreement on the CPU is unproven. `tasks.md` still shows finished work as open |
-| 2, Ministral 3 (002) | Yes | Q4_K_M is verified on Metal only. No reference data for the CPU or for the long prompt |
+| 1, correct output (001) | Yes | Qwen3 4B Q4_K_M passes `verify` on the CPU, with and without `--scalar`. The benchmarks on an idle machine |
+| 2, Ministral 3 (002) | Yes | Q4_K_M passes `verify` on Metal, and with the fast kernels on the CPU, including the prompt of 17,555 tokens. `--scalar` has one mismatch in the short prompts |
 | 3, fast products (001) | Yes | Faster than llama.cpp in every test, but measured on a busy machine |
-| 4, Q5_K and Q8_0 (003) | Yes | Q5_K_M passes `verify`. Q8_0 does not, and the cause is unknown |
+| 4, Q5_K and Q8_0 (003) | Yes | Q5_K_M passes `verify`. Q8_0 does not: one mismatch with the fast kernels and two with `--scalar`, explained as rounding in attention |
 | 5, speculative decoding (004) | Yes, with a draft model and from repeats | No spec of its own, and no comparison with the speculative decoding of llama.cpp |
 | 5, compact cache (005) | No | Now wave 10 |
 | MLX on the Mac (006) | Yes, verified for both Q4_K_M models | The speed target |
