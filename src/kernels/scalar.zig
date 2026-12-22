@@ -65,7 +65,8 @@ pub fn quantizeQ80(x: []const f32, out: []Q80) void {
         const inverse = if (largest == 0) 0 else 127 / largest;
         block.sum = 0;
         for (&block.q, values) |*q, v| {
-            q.* = @intCast(nearest(v * inverse));
+            // Damaged weights can make a value NaN, whose bits can give more than 127.
+            q.* = @truncate(@min(127, nearest(v * inverse)));
             block.sum += q.*;
         }
     }

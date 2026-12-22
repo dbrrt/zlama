@@ -161,6 +161,51 @@ test "unsupported and inconsistent Mistral 3 models are explained" {
     try expectError(unsupported, "tensor 'blk.0.ffn_gate_exps.weight' is not part of a supported model", experts);
 }
 
+/// Loads the file with every byte before the tensor data changed in several ways, one at a time. Models
+/// that still load must also run.
+fn changeEveryByte(file: builder.File) !void {
+    const bytes = try file.write(gpa);
+    defer gpa.free(bytes);
+    var data: usize = 0;
+    for (file.tensors) |t| data += std.mem.alignForward(usize, t.size, 32);
+    var loaded: usize = 0;
+    for (0..bytes.len - data) |i| {
+        const original = bytes[i];
+        defer bytes[i] = original;
+        for ([_]u8{ 0x00, 0x01, 0x7f, 0x80, 0xff }) |value| {
+            bytes[i] = value;
+            errdefer std.debug.print("byte {d} changed to {d}\n", .{ i, value });
+            var diag: zlama.Diagnostic = .{};
+            var m = Model.load(gpa, bytes, &diag) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                try std.testing.expect(diag.message().len > 0);
+                continue;
+            };
+            defer m.deinit();
+            var s = zlama.session.Session.init(gpa, &m, &zlama.kernels.Kernels.best, .{ .context = 3, .batch = 2 }, &diag) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                continue;
+            };
+            defer s.deinit(gpa);
+            loaded += 1;
+            const scores = try s.process(&.{ 1, 2, 3 });
+            try std.testing.expect(zlama.session.greedy(scores) < m.settings.vocabulary);
+        }
+    }
+    // Otherwise this has not tested the calculations.
+    try std.testing.expect(loaded > 0);
+}
+
+test "changing any byte of a Qwen3 model never crashes" {
+    try changeEveryByte(.{ .metadata = &metadata, .tensors = &tensors, .seed = 1 });
+}
+
+test "changing any byte of a Mistral 3 model never crashes" {
+    comptime var file = mistral(&.{});
+    file.seed = 1;
+    try changeEveryByte(file);
+}
+
 test "the target model" {
     const path = test_options.model_path orelse return error.SkipZigTest;
     var diag: zlama.Diagnostic = .{};

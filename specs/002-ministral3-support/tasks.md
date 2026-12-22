@@ -10,4 +10,4 @@
 - [ ] T008 Generate the reference data, including the equivalent runs, for the short prompts
 - [ ] T009 Pass `zlama verify --scalar` and `zlama verify` on the short prompts (SC-001)
 - [ ] T010 Generate the reference data for the long prompt, and pass `zlama verify` on it (SC-002)
-- [ ] T011 Test malformed and unsupported `mistral3` files in `tests/model_loading.zig`
+- [X] T011 Test malformed and unsupported `mistral3` files in `tests/model_loading.zig`

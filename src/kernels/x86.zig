@@ -238,9 +238,13 @@ pub fn quantizeQ80(x: []const f32, out: []Q80) void {
         var sum: I = @splat(0);
         inline for (0..4) |i| {
             const v: F = values[i * 8 ..][0..8].*;
-            const q = @as(I, @bitCast(v * factor + magic)) - @as(I, @bitCast(magic));
-            sum += q;
-            block.q[i * 8 ..][0..8].* = @as(@Vector(8, i8), @truncate(q));
+            const bits: I = @bitCast(v * factor + magic);
+            const rounded = (bits & @as(I, @splat(0x007fffff))) - @as(I, @splat(0x00400000));
+            const q = @min(rounded, @as(I, @splat(127)));
+            const stored: @Vector(8, i8) = @truncate(q);
+            block.q[i * 8 ..][0..8].* = stored;
+            // Not of `q`, which does not fit if the factor is infinite.
+            sum += @as(I, stored);
         }
         block.d = @as(f16, @floatCast(largest / 127));
         block.sum = @reduce(.Add, sum);

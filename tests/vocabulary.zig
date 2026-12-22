@@ -149,3 +149,34 @@ test "the Qwen3 chat format" {
     const end = t.control("<|im_end|>").?;
     try std.testing.expectEqual(1, std.mem.count(Token, actual.items, &.{end}));
 }
+
+test "changing any byte of the vocabulary never crashes" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const bytes = try (builder.File{ .metadata = try metadata(arena.allocator(), "tekken", &.{ "ab", "abc" }, &.{ "a b", "ab c" }, &.{ "<s>", "</s>" }) }).write(gpa);
+    defer gpa.free(bytes);
+    var loaded: usize = 0;
+    for (0..bytes.len) |i| {
+        const original = bytes[i];
+        defer bytes[i] = original;
+        for ([_]u8{ 0x00, 0x01, 0x7f, 0x80, 0xff }) |value| {
+            bytes[i] = value;
+            errdefer std.debug.print("byte {d} changed to {d}\n", .{ i, value });
+            var diag: zlama.Diagnostic = .{};
+            var file = zlama.gguf.Gguf.parse(gpa, bytes, &diag) catch continue;
+            defer file.deinit();
+            var t = Tokenizer.init(gpa, &file, &diag) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                try std.testing.expect(diag.message().len > 0);
+                continue;
+            };
+            defer t.deinit();
+            loaded += 1;
+            var tokens: std.ArrayList(Token) = .empty;
+            defer tokens.deinit(gpa);
+            try t.encode(gpa, "abc <s> x\u{e9}\xff", .recognise, &tokens);
+            for (tokens.items) |token| _ = t.printable(token);
+        }
+    }
+    try std.testing.expect(loaded > 0);
+}

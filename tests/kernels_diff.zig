@@ -127,6 +127,31 @@ test "activation quantisation is exactly equal" {
     }
 }
 
+test "activation quantisation survives damaged values" {
+    // Damaged weights can produce any of these.
+    const odd = [_]f32{
+        std.math.nan(f32),          -std.math.nan(f32),     @bitCast(@as(u32, 0x7fffffff)), @bitCast(@as(u32, 0xff800001)),
+        std.math.inf(f32),          -std.math.inf(f32),     std.math.floatMax(f32),         -std.math.floatMax(f32),
+        std.math.floatTrueMin(f32), std.math.floatMin(f32),
+    };
+    for (odd) |value| for ([_]usize{ 1, 7, 256 }) |count| {
+        var x: [256]f32 = undefined;
+        fill(&x, 1);
+        for (x[0..count]) |*v| v.* = value;
+        inline for (.{ Q8K, Q80 }, .{ "quantizeQ8K", "quantizeQ80" }) |X, name| {
+            var expected: [if (X == Q80) 8 else 1]X = undefined;
+            var actual = expected;
+            @field(scalar, name)(&x, &expected);
+            @field(best, name)(&x, &actual);
+            // The scales can be NaN, which is not equal to itself.
+            for (expected, actual) |e, a| {
+                try std.testing.expectEqualSlices(i8, &e.q, &a.q);
+                if (X == Q80) try std.testing.expectEqual(e.sum, a.sum) else try std.testing.expectEqualSlices(i16, &e.sums, &a.sums);
+            }
+        }
+    };
+}
+
 test "floating-point operations" {
     for (lengths) |n| for ([_]f32{ 1, 30 }) |scale| {
         const buffers = try gpa.alloc(f32, 6 * n);
