@@ -7,7 +7,7 @@
 - [X] T005 Add the rotation by family and temperature scaling in `src/forward.zig`
 - [X] T006 Add the chat format in `src/chat.zig`, with tests
 - [X] T007 Write the prompts in `tests/reference/prompts-mistral3.jsonl` and `prompts-mistral3-long.jsonl`
-- [ ] T008 Generate the reference data, including the equivalent runs, for the short prompts
+- [X] T008 Generate the reference data, including the equivalent runs, for the short prompts
 - [ ] T009 Pass `zlama verify --scalar` and `zlama verify` on the short prompts (SC-001)
 - [ ] T010 Generate the reference data for the long prompt, and pass `zlama verify` on it (SC-002)
 - [X] T011 Test malformed and unsupported `mistral3` files in `tests/model_loading.zig`
