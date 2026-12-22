@@ -194,7 +194,8 @@ const Heads = struct {
                 if (temperature != 1) for (query) |*q| {
                     q.* *= temperature;
                 };
-                // The reference also rounds the query to F16 before comparing it with the keys.
+                // The reference also rounds the query to F16 when it processes a single token, but not for
+                // several at once. Here the result must not depend on that, so it is always rounded.
                 for (query) |*q| q.* = @as(f16, @floatCast(q.*));
             }
         }
