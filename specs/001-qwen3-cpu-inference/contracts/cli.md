@@ -63,6 +63,11 @@ JSON output is one object:
 
 ## `verify`
 
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `--reference <file>` | required | Reference data for this model |
+| `--only <id,id,…>` | all prompts | Check only these prompts, so that slow `--scalar` runs can be split |
+
 Prints one line per prompt with the tokenisation result, the positions compared, the mismatches and
 the near-ties, followed by a summary. For each mismatch and near-tie it prints the prompt id, the
 position, both tokens and their scores. The format of the reference file is in
