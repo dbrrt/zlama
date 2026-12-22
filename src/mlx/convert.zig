@@ -3,9 +3,9 @@
 //! In that form, value = scale * q + bias, with one scale and one bias for each group of 32 columns.
 //! The values q of a row are one stream of bits, lowest bits first.
 //!
-//! MLX has no kernels for the groups of 16 that Q6_K uses. Those values are rounded to 8 bits in groups
-//! of 32, which adds an error of at most 1/510 of the range of the group. All other formats keep
-//! their exact values.
+//! MLX has no kernels for the groups of 16 that Q6_K uses, so those matrices become plain numbers.
+//! Rounding them to 8 bits in groups of 32 was faster, but failed the verification; see
+//! specs/006-mlx-backend/plan.md. All other formats keep their exact values.
 
 const std = @import("std");
 const Format = @import("../kernels/formats.zig").Format;
@@ -14,13 +14,13 @@ const Matrix = @import("../model.zig").Matrix;
 
 pub const group = 32;
 
-/// Bits for each value, or null for a matrix that stays in F32.
+/// Bits for each value, or null for a matrix that is stored as plain numbers.
 pub fn bitsFor(format: Format) ?u8 {
     return switch (format) {
-        .f32 => null,
+        .f32, .q6_k => null,
         .q4_k => 4,
         .q5_k => 5,
-        .q6_k, .q8_0 => 8,
+        .q8_0 => 8,
         // Rejected when the model is loaded.
         .f16 => unreachable,
     };
@@ -65,38 +65,19 @@ pub fn convertRows(m: Matrix, out: Buffers, begin: usize, end: usize) void {
                 const block_bytes = 256 / 8 * @as(usize, bits);
                 packBlock(bits, b, values[i * block_bytes ..][0..block_bytes]);
             },
-            .q6_k => for (m.blocks(formats.Q6K, row), 0..) |*b, i| {
-                var decoded: [256]f32 = undefined;
-                b.decode(&decoded);
-                for (0..8) |g| {
-                    const at = i * 8 + g;
-                    scales[at], biases[at] = roundGroup(decoded[g * group ..][0..group], values[at * group ..][0..group]);
-                }
-            },
-            .f32, .f16 => unreachable,
+            .f32, .q6_k, .f16 => unreachable,
         }
     }
 }
 
-fn packBlock(comptime bits: u8, block: anytype, out: *[256 * @as(usize, bits) / 8]u8) void {
+/// `block.value` gives the number to store for each of 256 columns.
+pub fn packBlock(comptime bits: u8, block: anytype, out: *[256 * @as(usize, bits) / 8]u8) void {
     // Eight values always fill whole bytes.
     for (0..32) |run| {
         var stream: u64 = 0;
         for (0..8) |i| stream |= @as(u64, block.value(run * 8 + i)) << @intCast(i * bits);
         for (0..bits) |i| out[run * bits + i] = @truncate(stream >> @intCast(i * 8));
     }
-}
-
-fn roundGroup(x: *const [group]f32, out: *[group]u8) struct { f32, f32 } {
-    const lowest = std.mem.min(f32, x);
-    const scale = (std.mem.max(f32, x) - lowest) / 255;
-    // A damaged file can hold infinite scales. The result is then as meaningless as the input.
-    if (!(scale > 0) or !std.math.isFinite(scale)) {
-        @memset(out, 0);
-        return .{ 0, lowest };
-    }
-    for (out, x) |*q, v| q.* = @intFromFloat(std.math.clamp(@round((v - lowest) / scale), 0, 255));
-    return .{ scale, lowest };
 }
 
 /// Reads one value back, for tests.
@@ -117,7 +98,7 @@ test "converted weights keep their values" {
     var prng: std.Random.DefaultPrng = .init(1);
     const rows = 3;
     const cols = 512;
-    inline for ([_]Format{ .q4_k, .q5_k, .q6_k, .q8_0 }) |format| {
+    inline for ([_]Format{ .q4_k, .q5_k, .q8_0 }) |format| {
         const Block = format.Block();
         var blocks: [rows * cols / format.blockLen()]Block = undefined;
         prng.random().bytes(std.mem.sliceAsBytes(&blocks));
@@ -139,22 +120,8 @@ test "converted weights keep their values" {
         for (0..rows) |row| {
             var expected: [cols]f32 = undefined;
             decodeRow(m, row, &expected);
-            for (expected, 0..) |e, col| {
-                const g = col / group * group;
-                const values = expected[g..][0..group];
-                const range = std.mem.max(f32, values) - std.mem.min(f32, values);
-                // Beyond the rounding of Q6_K, only the last bits of F32 may differ.
-                const tolerance = (if (format == .q6_k) range / 510 else 0) + 1e-5;
-                try std.testing.expectApproxEqAbs(e, valueAt(m, out, row, col), tolerance);
-            }
+            // Only the last bits of F32 may differ.
+            for (expected, 0..) |e, col| try std.testing.expectApproxEqAbs(e, valueAt(m, out, row, col), 1e-5);
         }
     }
-}
-
-test "a group of equal values" {
-    var out: [group]u8 = undefined;
-    const x: [group]f32 = @splat(-0.5);
-    try std.testing.expectEqual(.{ 0, -0.5 }, roundGroup(&x, &out));
-    const damaged: [group]f32 = @splat(std.math.inf(f32));
-    _ = roundGroup(&damaged, &out);
 }

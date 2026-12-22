@@ -15,12 +15,14 @@
 
 The commands are in [quickstart.md](./quickstart.md).
 
-- [ ] T006 Install Zig 0.16.0 and mlx-c, build with `-Dmlx=/opt/homebrew`, and pass `zig build test`
-- [ ] T007 Record the versions of MLX and mlx-c that were tested, and check that they match the findings
-- [ ] T008 Build the pinned llama.cpp with Metal, and generate reference data and limits for it
-- [ ] T009 Pass `zlama verify --backend mlx` in F16 and F32
-- [ ] T010 Measure llama.cpp Metal and zlama, and write the target in `spec.md`
-- [ ] T011 Measure the alternatives for Q6_K, and keep the best one
+- [X] T006 Install Zig 0.16.0 and mlx-c, build with `-Dmlx=/opt/homebrew`, and pass `zig build test`
+- [X] T007 Record the versions of MLX and mlx-c that were tested, and check that they match the findings
+  (MLX 0.33.0 and mlx-c 0.8.0; there are still no kernels for groups of 16)
+- [X] T008 Build the pinned llama.cpp with Metal, and generate reference data and limits for it
+- [X] T009 Pass `zlama verify --backend mlx` in F16 and F32
+- [ ] T010 Measure llama.cpp Metal and zlama, and write the target in `spec.md` (measured; the target is open)
+- [X] T011 Measure the alternatives for Q6_K, and keep the best one (kernels of our own; results in `plan.md`)
+- [X] T017 Verify Ministral 3 3B Q4_K_M on Metal in F16 and F32
 - [X] T012 Test that the cache is updated in place and that memory does not grow (in `tests/mlx.zig`; passes on
   the CPU, and T006 repeats it on Metal)
 - [ ] T014 If the CPU's share of the time matters, choose the next token on the GPU, so that the next graph can be
