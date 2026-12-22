@@ -70,7 +70,8 @@ pub fn convertRows(m: Matrix, out: Buffers, begin: usize, end: usize) void {
     }
 }
 
-fn packBlock(comptime bits: u8, block: anytype, out: *[256 * @as(usize, bits) / 8]u8) void {
+/// `block.value` gives the number to store for each of 256 columns.
+pub fn packBlock(comptime bits: u8, block: anytype, out: *[256 * @as(usize, bits) / 8]u8) void {
     // Eight values always fill whole bytes.
     for (0..32) |run| {
         var stream: u64 = 0;

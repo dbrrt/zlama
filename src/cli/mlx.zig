@@ -22,7 +22,7 @@ pub fn open(gpa: std.mem.Allocator, model: *const Model, precision: ?args.MlxPre
         inline else => |p| @field(backend.Precision, @tagName(p)),
     }, diag);
     std.debug.print("backend: MLX on {s}, {t}, {d:.2} GiB of weights\n\n", .{
-        engine.deviceName(), engine.precision, gib(backend.Engine.weightBytes(model, engine.precision)),
+        engine.deviceName(), engine.precision, gib(backend.Engine.weightBytes(model, engine.precision, engine.on_gpu)),
     });
     return engine;
 }

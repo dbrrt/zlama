@@ -144,7 +144,7 @@ test "the memory for weights and cache is known in advance" {
     defer arena.deinit();
     var diag: zlama.Diagnostic = .{};
     // Vectors, quantised matrices and periods; then matrices in F32.
-    inline for (.{ .{ "mistral3", .q5_k, 13 }, .{ "qwen3", .f32, 0 } }) |case| {
+    inline for (.{ .{ "mistral3", .q5_k, 13 }, .{ "qwen3", .q6_k, 14 }, .{ "qwen3", .f32, 0 } }) |case| {
         const family, const format, const id = case;
         var model = try random_model.load(arena.allocator(), family, format, id, 7, &diag);
         defer model.deinit();
@@ -158,7 +158,7 @@ test "the memory for weights and cache is known in advance" {
             const reserved = try activeMemory();
             // MLX rounds each of about 40 arrays up, on Metal to pages of 16 KiB.
             const rounding = 40 * 16 * 1024;
-            try expectWithin(zlama.mlx.Engine.weightBytes(&model, precision), loaded - start, rounding);
+            try expectWithin(zlama.mlx.Engine.weightBytes(&model, precision, engine.on_gpu), loaded - start, rounding);
             try expectWithin(zlama.mlx.Session.cacheBytes(&model, 100), reserved - loaded, rounding);
         }
     }
@@ -176,7 +176,8 @@ test "what does not fit in the GPU's memory is refused" {
     var model = try random_model.load(arena.allocator(), "qwen3", .q4_k, 12, 7, &diag);
     defer model.deinit();
     const start = try activeMemory();
-    const weights = zlama.mlx.Engine.weightBytes(&model, .f16);
+    // Q4_K takes the same memory everywhere.
+    const weights = zlama.mlx.Engine.weightBytes(&model, .f16, false);
     try std.testing.expectError(error.OutOfMemory, zlama.mlx.checkMemory(start + weights - 1, weights, "the weights need", "", &diag));
     try zlama.mlx.checkMemory(start + weights, weights, "the weights need", "", &diag);
 
