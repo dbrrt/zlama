@@ -7,6 +7,7 @@ const pack = zlama.pack;
 const scalar = zlama.kernels.Kernels.scalar;
 const best = zlama.kernels.Kernels.best;
 const Q8K = zlama.kernels.Q8K;
+const Q80 = zlama.kernels.Q80;
 const gpa = std.testing.allocator;
 
 var prng: std.Random.DefaultPrng = .init(0x7a6c616d61);
@@ -27,23 +28,24 @@ fn fill(x: []f32, scale: f32) void {
     for (x) |*v| v.* = random.floatNorm(f32) * scale;
 }
 
-fn randomActivations(rows: []Q8K, extreme: bool) !void {
-    const x = try gpa.alloc(f32, rows.len * 256);
+fn randomActivations(comptime X: type, rows: []X, extreme: bool) !void {
+    const x = try gpa.alloc(f32, rows.len * (if (X == Q80) 32 else 256));
     defer gpa.free(x);
     // Equal magnitudes give the largest possible integers.
     for (x) |*v| v.* = if (extreme) (if (random.boolean()) 1 else -1) else random.floatNorm(f32);
-    scalar.quantizeQ8K(x, rows);
+    if (X == Q80) scalar.quantizeQ80(x, rows) else scalar.quantizeQ8K(x, rows);
 }
 
 test "quantised products are exactly equal" {
-    inline for (.{ pack.Q4Kx8, pack.Q6Kx8 }, .{ "packedQ4K", "packedQ6K" }) |P, name| {
-        for ([_]usize{ 1, 3 }) |blocks| for ([_]usize{ 1, 2, 4, 5, 11 }) |rows| for (0..8) |round| {
-            const extreme = round < 2;
+    inline for (.{ pack.Q8_0x8, pack.Q4Kx8, pack.Q5Kx8, pack.Q6Kx8 }, .{ "packedQ80", "packedQ4K", "packedQ5K", "packedQ6K" }) |P, name| {
+        const X = if (P == pack.Q8_0x8) Q80 else Q8K;
+        for ([_]usize{ 1, 3 }) |blocks| for ([_]usize{ 1, 2, 4, 5, 11 }) |rows| for (0..9) |round| {
+            const extreme = round < 3;
             const w = try gpa.alloc(P, blocks);
             defer gpa.free(w);
             random.bytes(std.mem.sliceAsBytes(w));
             for (w) |*block| {
-                if (extreme) @memset(std.mem.asBytes(block), if (round == 0) 0xFF else 0x80);
+                if (extreme) @memset(std.mem.asBytes(block), ([_]u8{ 0xFF, 0x80, 0 })[round]);
                 // Weights use 6 bits for these scales.
                 if (@hasField(P, "mins")) {
                     for (&block.scales) |*s| for (s) |*v| {
@@ -54,9 +56,9 @@ test "quantised products are exactly equal" {
                 }
                 for (&block.d) |*d| d.* = @floatCast(random.float(f32));
             }
-            const x = try gpa.alloc(Q8K, rows * blocks);
+            const x = try gpa.alloc(X, rows * blocks);
             defer gpa.free(x);
-            try randomActivations(x, extreme);
+            try randomActivations(X, x, extreme);
             // Space between the results shows whether a kernel writes outside its own.
             const stride = 11;
             const expected = try gpa.alloc(f32, rows * stride);
@@ -73,9 +75,11 @@ test "quantised products are exactly equal" {
 }
 
 test "packed and stored weights give equal products" {
-    inline for (.{ pack.Q4Kx8, pack.Q6Kx8 }, .{ .q4_k, .q6_k }) |P, format| {
+    inline for (.{ pack.Q8_0x8, pack.Q4Kx8, pack.Q5Kx8, pack.Q6Kx8 }, .{ .q8_0, .q4_k, .q5_k, .q6_k }) |P, format| {
+        const X = if (P == pack.Q8_0x8) Q80 else Q8K;
+        const blocks = if (P == pack.Q8_0x8) 16 else 2;
         const rows = 13;
-        const source = try gpa.alloc(P.Source, rows * 2);
+        const source = try gpa.alloc(P.Source, rows * blocks);
         defer gpa.free(source);
         random.bytes(std.mem.sliceAsBytes(source));
         for (source) |*block| {
@@ -83,17 +87,18 @@ test "packed and stored weights give equal products" {
             if (@hasField(P.Source, "dmin")) block.dmin = 0.02;
         }
         var m: zlama.model.Matrix = .{ .format = format, .rows = rows, .cols = 512, .data = std.mem.sliceAsBytes(source) };
-        var x: [6]Q8K = undefined;
-        try randomActivations(&x, false);
+        var x: [3 * blocks]X = undefined;
+        try randomActivations(X, &x, false);
+        const input: zlama.kernels.Input = if (X == Q80) .{ .q8_0 = &x } else .{ .q8k = &x };
         var expected: [3 * rows]f32 = undefined;
         var actual: [3 * rows]f32 = undefined;
-        for (0..2) |piece| scalar.multiplyPiece(m, piece, .{ .q8k = &x }, 3, &expected);
+        for (0..2) |piece| scalar.multiplyPiece(m, piece, input, 3, &expected);
 
         const groups = try gpa.alignedAlloc(u8, .@"32", pack.packedBytes(m));
         defer gpa.free(groups);
         pack.packGroups(m, groups, 0, 1);
         m.groups = groups;
-        for (0..2) |piece| best.multiplyPiece(m, piece, .{ .q8k = &x }, 3, &actual);
+        for (0..2) |piece| best.multiplyPiece(m, piece, input, 3, &actual);
         try std.testing.expectEqualSlices(f32, &expected, &actual);
     }
 }
@@ -113,6 +118,12 @@ test "activation quantisation is exactly equal" {
         scalar.quantizeQ8K(&x, &expected);
         best.quantizeQ8K(&x, &actual);
         try std.testing.expectEqualDeep(expected, actual);
+
+        var expected_q80: [16]Q80 = undefined;
+        var actual_q80: [16]Q80 = undefined;
+        scalar.quantizeQ80(&x, &expected_q80);
+        best.quantizeQ80(&x, &actual_q80);
+        try std.testing.expectEqualDeep(expected_q80, actual_q80);
     }
 }
 

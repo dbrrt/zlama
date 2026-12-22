@@ -17,7 +17,7 @@
 - **Q8_0, 8 rows**: 32 columns, 8 scales, and the values stored with 128 added, because `vpdpbusd` takes
   one unsigned side. The kernel subtracts 128 times the sum of the activations.
 - **Without AVX-VNNI**: `vpmaddubsw` saturates for unsigned values of 128 and above, so Q8_0 needs its own
-  path there.
+  path there: the top bit and the lower 7 bits are multiplied separately.
 
 ## Constitution Check
 

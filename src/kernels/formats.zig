@@ -81,6 +81,10 @@ pub const Q8_0 = extern struct {
     d: f16,
     q: [32]i8,
 
+    pub fn value(b: *const Q8_0, column: usize) i8 {
+        return b.q[column];
+    }
+
     pub fn decode(b: *const Q8_0, out: *[32]f32) void {
         for (out, b.q) |*o, q| o.* = @as(f32, q) * @as(f32, b.d);
     }

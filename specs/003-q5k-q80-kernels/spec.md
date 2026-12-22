@@ -36,5 +36,6 @@ The same for Q8_0.
 
 - **SC-001**: `zlama verify` passes for both files.
 - **SC-002**: The targets are set from a measured baseline of the reference build before any kernel is
-  tuned. *Baseline: not measured yet.*
+  tuned. *Provisional baseline, on a busy
+  machine: see [benchmarks.md](./benchmarks.md). The targets are open until an idle measurement.*
 - **SC-003**: Results for Q4_K_M do not change, and its speed does not fall by more than the spread.

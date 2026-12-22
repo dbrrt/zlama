@@ -1,7 +1,7 @@
 //! Weights rearranged for fast products: 8 rows interleaved in steps of 4 values.
 //!
 //! One vector register then holds 4 values from each of 8 rows, which is what `vpdpbusd` takes, and
-//! each 32-bit lane belongs to one row. The values keep their stored size.
+//! each 32-bit lane belongs to one row. The values take as much space as in the file.
 
 const std = @import("std");
 const formats = @import("kernels/formats.zig");
@@ -34,6 +34,60 @@ pub const Q4Kx8 = extern struct {
     /// The stored value at one place, for the scalar reference.
     pub fn value(b: *const Q4Kx8, row: usize, column: usize) i32 {
         return nibble(&b.q[column / 32][column % 32 / 8], row, column);
+    }
+};
+
+/// 256 columns of 8 rows in Q5_K.
+pub const Q5Kx8 = extern struct {
+    /// The lower 4 bits, like `Q4Kx8.q`.
+    low: [8][4][32]u8,
+    /// The top bits, indexed by group of 32 columns, then row and column within a step. Bit s of a byte
+    /// belongs to step s.
+    high: [8][32]u8,
+    scales: [8][8]u8,
+    /// Like `Q4Kx8.mins`.
+    mins: [4][8][2]u8,
+    d: [8]f16,
+    dmin: [8]f16,
+
+    pub const Source = formats.Q5K;
+
+    fn pack(out: *Q5Kx8, rows: [8]*const formats.Q5K) void {
+        out.high = @splat(@splat(0));
+        for (rows, 0..) |row, r| {
+            packScales(out, row, r);
+            for (0..256) |column| {
+                const q = row.value(column);
+                setNibble(&out.low[column / 32][column % 32 / 8], r, column, q & 15);
+                out.high[column / 32][r * 4 + column % 4] |= q >> 4 << @intCast(column % 32 / 4);
+            }
+        }
+    }
+
+    pub fn value(b: *const Q5Kx8, row: usize, column: usize) i32 {
+        const high = b.high[column / 32][row * 4 + column % 4] >> @intCast(column % 32 / 4) & 1;
+        return nibble(&b.low[column / 32][column % 32 / 8], row, column) | @as(i32, high) << 4;
+    }
+};
+
+/// 32 columns of 8 rows in Q8_0.
+pub const Q8_0x8 = extern struct {
+    /// The values with 128 added, because `vpdpbusd` needs one unsigned side. Indexed by step, then row
+    /// and column within the step.
+    q: [8][32]u8,
+    d: [8]f16,
+
+    pub const Source = formats.Q8_0;
+
+    fn pack(out: *Q8_0x8, rows: [8]*const formats.Q8_0) void {
+        for (rows, 0..) |row, r| {
+            out.d[r] = row.d;
+            for (row.q, 0..) |q, column| out.q[column / 4][r * 4 + column % 4] = @intCast(@as(i32, q) + 128);
+        }
+    }
+
+    pub fn value(b: *const Q8_0x8, row: usize, column: usize) i32 {
+        return @as(i32, b.q[column / 4][row * 4 + column % 4]) - 128;
     }
 };
 
@@ -92,7 +146,9 @@ fn nibble(bytes: *const [32]u8, row: usize, column: usize) i32 {
 /// The packed form of a format, or null if there is none.
 pub fn Packed(comptime format: formats.Format) ?type {
     return switch (format) {
+        .q8_0 => Q8_0x8,
         .q4_k => Q4Kx8,
+        .q5_k => Q5Kx8,
         .q6_k => Q6Kx8,
         else => null,
     };
@@ -139,7 +195,7 @@ pub fn groupBlocks(comptime P: type, m: Matrix, group: usize) []const P {
 test "packing keeps every value" {
     const gpa = std.testing.allocator;
     var prng: std.Random.DefaultPrng = .init(7);
-    inline for ([_]formats.Format{ .q4_k, .q6_k }) |format| for ([_]u32{ 7, 8, 21 }) |rows| {
+    inline for ([_]formats.Format{ .q8_0, .q4_k, .q5_k, .q6_k }) |format| for ([_]u32{ 7, 8, 21 }) |rows| {
         const P = Packed(format).?;
         const cols = 512;
         const source = try gpa.alloc(P.Source, rows * (cols / format.blockLen()));

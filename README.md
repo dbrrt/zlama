@@ -45,7 +45,7 @@ zig build -Doptimize=ReleaseFast -Dmlx=/opt/homebrew
 ## Features
 
 - Runs Qwen3 and Ministral 3 models from GGUF files.
-- Fastest with Q4_K_M files. Q5_K_M and Q8_0 files also run, but slowly on Linux for now.
+- Runs Q4_K_M, Q5_K_M and Q8_0 files. Q4_K_M writes fastest.
 - Needs no other library on Linux.
 - Speeds up text that repeats itself, such as code edits.
 - Lets a small model speed up a larger one.

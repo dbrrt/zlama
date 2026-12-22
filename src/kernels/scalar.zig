@@ -16,6 +16,15 @@ pub const Q8K = struct {
     sums: [16]i16,
 };
 
+/// 32 activation values, for products with Q8_0 weights: value = d * q.
+pub const Q80 = struct {
+    /// Rounded to F16, as the reference stores it.
+    d: f32,
+    q: [32]i8,
+    /// The sum of the values. It lets the products correct for a constant offset in the weights.
+    sum: i32,
+};
+
 /// Rounds to the nearest integer, and halves to the even one, as the reference does.
 fn nearest(x: f32) i32 {
     // Adding 1.5 * 2^23 leaves the rounded integer in the lowest 23 bits.
@@ -46,24 +55,28 @@ pub fn quantizeQ8K(x: []const f32, out: []Q8K) void {
 }
 
 /// Quantises for products with Q8_0 weights, which use Q8_0 on both sides.
-pub fn quantizeQ80(x: []const f32, out: []formats.Q8_0) void {
+pub fn quantizeQ80(x: []const f32, out: []Q80) void {
     std.debug.assert(x.len == out.len * 32);
     for (out, 0..) |*block, b| {
         const values = x[b * 32 ..][0..32];
         var largest: f32 = 0;
         for (values) |v| largest = @max(largest, @abs(v));
-        block.d = @floatCast(largest / 127);
+        block.d = @as(f16, @floatCast(largest / 127));
         const inverse = if (largest == 0) 0 else 127 / largest;
-        for (&block.q, values) |*q, v| q.* = @intCast(nearest(v * inverse));
+        block.sum = 0;
+        for (&block.q, values) |*q, v| {
+            q.* = @intCast(nearest(v * inverse));
+            block.sum += q.*;
+        }
     }
 }
 
-pub fn dotQ80(weights: []const formats.Q8_0, x: []const formats.Q8_0) f32 {
+pub fn dotQ80(weights: []const formats.Q8_0, x: []const Q80) f32 {
     var total: f32 = 0;
     for (weights, x) |*w, *a| {
         var sum: i32 = 0;
         for (w.q, a.q) |qw, qa| sum += @as(i32, qw) * qa;
-        total += @as(f32, @floatFromInt(sum)) * (@as(f32, w.d) * @as(f32, a.d));
+        total += @as(f32, @floatFromInt(sum)) * (@as(f32, w.d) * a.d);
     }
     return total;
 }
@@ -134,6 +147,24 @@ pub fn dotF32(a: []const f32, b: []const f32) f32 {
 /// `x`. The 8 results for activation row i go to `out[i * stride]` and the places after it.
 pub fn packedQ4K(blocks: []const pack.Q4Kx8, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void {
     packedWithMinimums(pack.Q4Kx8, blocks, x, rows, out, stride);
+}
+
+/// Like `packedQ4K`.
+pub fn packedQ5K(blocks: []const pack.Q5Kx8, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void {
+    packedWithMinimums(pack.Q5Kx8, blocks, x, rows, out, stride);
+}
+
+/// Like `packedQ4K`.
+pub fn packedQ80(blocks: []const pack.Q8_0x8, x: [*]const Q80, rows: usize, out: [*]f32, stride: usize) void {
+    for (0..rows) |i| for (0..pack.rows_per_group) |r| {
+        var total: f32 = 0;
+        for (blocks, x[i * blocks.len ..][0..blocks.len]) |*w, *a| {
+            var sum: i32 = 0;
+            for (a.q, 0..) |q, column| sum += w.value(r, column) * q;
+            total += @as(f32, @floatFromInt(sum)) * (@as(f32, w.d[r]) * a.d);
+        }
+        out[i * stride + r] = total;
+    };
 }
 
 fn packedWithMinimums(comptime P: type, blocks: []const P, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void {
@@ -369,11 +400,12 @@ test "Q8_0 activations and products" {
     x[0] = 2;
     x[1] = -2;
     x[2] = 1;
-    var a: [2]formats.Q8_0 = undefined;
+    var a: [2]Q80 = undefined;
     quantizeQ80(&x, &a);
     try expectEqual(@as(f16, 2.0 / 127.0), a[0].d);
     try expectEqual([4]i8{ 127, -127, 64, 0 }, a[0].q[0..4].*); // 63.5 rounds to the even neighbour
-    try expectEqual(formats.Q8_0{ .d = 0, .q = @splat(0) }, a[1]);
+    try expectEqual(64, a[0].sum);
+    try expectEqual(Q80{ .d = 0, .q = @splat(0), .sum = 0 }, a[1]);
 
     const w: [2]formats.Q8_0 = .{ .{ .d = 0.5, .q = @splat(-128) }, .{ .d = 1, .q = @splat(1) } };
     try expectApprox(-128 * 64 * 0.5 * 2.0 / 127.0, dotQ80(&w, &a), 0.05);

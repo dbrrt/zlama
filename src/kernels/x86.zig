@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const pack = @import("../pack.zig");
 const scalar = @import("scalar.zig");
 const Q8K = scalar.Q8K;
+const Q80 = scalar.Q80;
 
 const features = builtin.cpu.features;
 const has_vnni = std.Target.x86.featureSetHas(features, .avxvnni);
@@ -38,6 +39,15 @@ inline fn dot4(sum: I, unsigned: B, signed: B) I {
     return sum +% madd(pairs, @splat(1));
 }
 
+/// Like `dot4`, for any unsigned bytes.
+inline fn dot4Full(sum: I, unsigned: B, signed: B) I {
+    if (has_vnni) return dot4(sum, unsigned, signed);
+    // A pair of products is at most 2 * 128 * 128 with either part, which 16 bits hold for the signed
+    // values from -127 to 127 that occur here.
+    const top: B = @splat(128);
+    return dot4(dot4(sum, unsigned & ~top, signed), unsigned & top, signed);
+}
+
 inline fn madd(a: @Vector(16, i16), b: @Vector(16, i16)) I {
     return asm ("vpmaddwd %[b], %[a], %[out]"
         : [out] "=x" (-> I),
@@ -61,10 +71,9 @@ const tile = 4;
 
 /// Splits the rows of `x` into tiles and calls `kernel` on each.
 inline fn tiled(
-    comptime P: type,
     comptime kernel: anytype,
-    blocks: []const P,
-    x: [*]const Q8K,
+    blocks: anytype,
+    x: anytype,
     rows: usize,
     out: [*]f32,
     stride: usize,
@@ -75,24 +84,48 @@ inline fn tiled(
 }
 
 pub fn packedQ4K(blocks: []const pack.Q4Kx8, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void {
-    tiled(pack.Q4Kx8, kernelQ4K, blocks, x, rows, out, stride);
+    tiled(kernelQ4K, blocks, x, rows, out, stride);
+}
+
+pub fn packedQ5K(blocks: []const pack.Q5Kx8, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void {
+    tiled(kernelQ5K, blocks, x, rows, out, stride);
 }
 
 fn kernelQ4K(comptime n: usize, blocks: []const pack.Q4Kx8, x: [*]const Q8K, out: [*]f32, stride: usize) void {
+    kernelWithMinimums(n, pack.Q4Kx8, blocks, x, out, stride);
+}
+
+fn kernelQ5K(comptime n: usize, blocks: []const pack.Q5Kx8, x: [*]const Q8K, out: [*]f32, stride: usize) void {
+    kernelWithMinimums(n, pack.Q5Kx8, blocks, x, out, stride);
+}
+
+/// The top bit of a Q5_K value as 16 or 0, for one step.
+inline fn topBits(high: B, comptime step: usize) B {
+    const moved = if (step < 4) high << @splat(4 - step) else high >> @splat(step - 4);
+    return moved & @as(B, @splat(16));
+}
+
+inline fn kernelWithMinimums(comptime n: usize, comptime P: type, blocks: []const P, x: [*]const Q8K, out: [*]f32, stride: usize) void {
+    @setEvalBranchQuota(10_000);
     const low: B = @splat(15);
     var totals: [n]F = @splat(@splat(0));
     for (blocks, 0..) |*w, b| {
         var a: [n]*const Q8K = undefined;
         inline for (0..n) |i| a[i] = &x[i * blocks.len + b];
-        @prefetch(@as([*]const u8, @ptrCast(w)) + 2 * @sizeOf(pack.Q4Kx8), .{});
+        @prefetch(@as([*]const u8, @ptrCast(w)) + 2 * @sizeOf(P), .{});
 
         var sums: [n]I = @splat(@splat(0));
         inline for (0..8) |g| {
             var group: [n]I = @splat(@splat(0));
             inline for (0..4) |pair| {
-                const bytes: B = w.q[g][pair];
-                const first = bytes & low;
-                const second = bytes >> @splat(4);
+                const bytes: B = if (P == pack.Q5Kx8) w.low[g][pair] else w.q[g][pair];
+                var first = bytes & low;
+                var second = bytes >> @splat(4);
+                if (P == pack.Q5Kx8) {
+                    const high: B = w.high[g];
+                    first |= topBits(high, 2 * pair);
+                    second |= topBits(high, 2 * pair + 1);
+                }
                 const at = g * 32 + pair * 8;
                 inline for (0..n) |i| {
                     group[i] = dot4(group[i], first, repeat4(a[i].q[at..][0..4]));
@@ -128,10 +161,11 @@ inline fn addBlock(comptime n: usize, w: anytype, a: [n]*const Q8K, sums: *const
 }
 
 pub fn packedQ6K(blocks: []const pack.Q6Kx8, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void {
-    tiled(pack.Q6Kx8, kernelQ6K, blocks, x, rows, out, stride);
+    tiled(kernelQ6K, blocks, x, rows, out, stride);
 }
 
 fn kernelQ6K(comptime n: usize, blocks: []const pack.Q6Kx8, x: [*]const Q8K, out: [*]f32, stride: usize) void {
+    @setEvalBranchQuota(10_000);
     const low: B = @splat(15);
     const upper: B = @splat(0x30);
     var totals: [n]F = @splat(@splat(0));
@@ -165,6 +199,52 @@ fn kernelQ6K(comptime n: usize, blocks: []const pack.Q6Kx8, x: [*]const Q8K, out
         }
     }
     inline for (0..n) |i| out[i * stride ..][0..8].* = totals[i];
+}
+
+pub fn packedQ80(blocks: []const pack.Q8_0x8, x: [*]const Q80, rows: usize, out: [*]f32, stride: usize) void {
+    tiled(kernelQ80, blocks, x, rows, out, stride);
+}
+
+fn kernelQ80(comptime n: usize, blocks: []const pack.Q8_0x8, x: [*]const Q80, out: [*]f32, stride: usize) void {
+    @setEvalBranchQuota(10_000);
+    var totals: [n]F = @splat(@splat(0));
+    for (blocks, 0..) |*w, b| {
+        var a: [n]*const Q80 = undefined;
+        var sums: [n]I = undefined;
+        inline for (0..n) |i| {
+            a[i] = &x[i * blocks.len + b];
+            // The stored values are 128 too high.
+            sums[i] = @splat(-128 * a[i].sum);
+        }
+        inline for (0..8) |step| {
+            const bytes: B = w.q[step];
+            inline for (0..n) |i| sums[i] = dot4Full(sums[i], bytes, repeat4(a[i].q[step * 4 ..][0..4]));
+        }
+        const d = toFloats(&w.d);
+        inline for (0..n) |i| totals[i] += @as(F, @floatFromInt(sums[i])) * (d * @as(F, @splat(a[i].d)));
+    }
+    inline for (0..n) |i| out[i * stride ..][0..8].* = totals[i];
+}
+
+pub fn quantizeQ80(x: []const f32, out: []Q80) void {
+    std.debug.assert(x.len == out.len * 32);
+    const magic: F = @splat(12582912.0);
+    for (out, 0..) |*block, b| {
+        const values = x[b * 32 ..][0..32];
+        var high: F = @splat(0);
+        inline for (0..4) |i| high = @max(high, @abs(@as(F, values[i * 8 ..][0..8].*)));
+        const largest = @reduce(.Max, high);
+        const factor: F = @splat(if (largest == 0) 0 else 127 / largest);
+        var sum: I = @splat(0);
+        inline for (0..4) |i| {
+            const v: F = values[i * 8 ..][0..8].*;
+            const q = @as(I, @bitCast(v * factor + magic)) - @as(I, @bitCast(magic));
+            sum += q;
+            block.q[i * 8 ..][0..8].* = @as(@Vector(8, i8), @truncate(q));
+        }
+        block.d = @as(f16, @floatCast(largest / 127));
+        block.sum = @reduce(.Add, sum);
+    }
 }
 
 pub fn quantizeQ8K(x: []const f32, out: []Q8K) void {

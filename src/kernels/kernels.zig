@@ -11,13 +11,13 @@ const PositionScaling = @import("../model.zig").PositionScaling;
 const scalar_versions = @import("scalar.zig");
 const x86 = @import("x86.zig");
 pub const Q8K = scalar_versions.Q8K;
-pub const Q8_0 = formats.Q8_0;
+pub const Q80 = scalar_versions.Q80;
 
 /// Rows of input for products. The quantised forms hold the same rows, for matrices that need them.
 pub const Input = struct {
     floats: []const f32 = &.{},
     q8k: []const Q8K = &.{},
-    q8_0: []const Q8_0 = &.{},
+    q8_0: []const Q80 = &.{},
     /// The row to begin with.
     first: usize = 0,
 };
@@ -27,12 +27,14 @@ pub const Kernels = struct {
     use_packed: bool,
 
     quantizeQ8K: *const fn (x: []const f32, out: []Q8K) void,
-    quantizeQ80: *const fn (x: []const f32, out: []Q8_0) void,
-    dotQ80: *const fn (weights: []const Q8_0, x: []const Q8_0) f32,
+    quantizeQ80: *const fn (x: []const f32, out: []Q80) void,
+    dotQ80: *const fn (weights: []const formats.Q8_0, x: []const Q80) f32,
     dotQ4K: *const fn (weights: []const formats.Q4K, x: []const Q8K) f32,
     dotQ5K: *const fn (weights: []const formats.Q5K, x: []const Q8K) f32,
     dotQ6K: *const fn (weights: []const formats.Q6K, x: []const Q8K) f32,
     packedQ4K: *const fn (blocks: []const pack.Q4Kx8, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void,
+    packedQ5K: *const fn (blocks: []const pack.Q5Kx8, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void,
+    packedQ80: *const fn (blocks: []const pack.Q8_0x8, x: [*]const Q80, rows: usize, out: [*]f32, stride: usize) void,
     packedQ6K: *const fn (blocks: []const pack.Q6Kx8, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void,
     dotF32: *const fn (a: []const f32, b: []const f32) f32,
     dotKeys: *const fn (keys: []const f16, query: []const f32, scale: f32, out: []f32) void,
@@ -92,7 +94,9 @@ pub const Kernels = struct {
                 const quantized = all[x.first * len ..][0 .. count * len];
                 if (comptime pack.Packed(format)) |P| if (matrix.groups != null and last - first == pack.rows_per_group) {
                     const multiply = switch (format) {
+                        .q8_0 => k.packedQ80,
                         .q4_k => k.packedQ4K,
+                        .q5_k => k.packedQ5K,
                         .q6_k => k.packedQ6K,
                         else => comptime unreachable,
                     };

@@ -5,7 +5,7 @@ const Diagnostic = @import("Diagnostic.zig");
 const forward = @import("forward.zig");
 const Kernels = @import("kernels/kernels.zig").Kernels;
 const Q8K = @import("kernels/kernels.zig").Q8K;
-const Q8_0 = @import("kernels/kernels.zig").Q8_0;
+const Q80 = @import("kernels/kernels.zig").Q80;
 const Model = @import("model.zig").Model;
 const Pool = @import("threads.zig").Pool;
 const Runtime = @import("runtime.zig").Runtime;
@@ -71,7 +71,7 @@ pub const Session = struct {
     /// The input of a product in the forms of `Format.InputForm`. Only those that the model
     /// uses have memory.
     quantized: []Q8K,
-    quantized_q8_0: []Q8_0,
+    quantized_q8_0: []Q80,
 
     pub const InitError = error{ ContextTooLarge, OutOfMemory };
 
