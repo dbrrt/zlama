@@ -1,0 +1,75 @@
+const std = @import("std");
+const zon = @import("build.zig.zon");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const test_model = b.option(
+        []const u8,
+        "test-model",
+        "Path to Qwen3-4B-Instruct-2507 Q4_K_M; tests that need it are skipped without it",
+    );
+
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", zon.version);
+    options.addOption([]const u8, "commit", gitCommit(b));
+
+    const test_options = b.addOptions();
+    test_options.addOption(?[]const u8, "model_path", test_model);
+
+    const zlama = b.addModule("zlama", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    zlama.addOptions("build_options", options);
+
+    // Zig's own x86-64 backend cannot assemble the AVX-VNNI instructions that the kernels use, so
+    // every artifact is built with LLVM, including debug and test builds.
+    const exe = b.addExecutable(.{
+        .name = "zlama",
+        .use_llvm = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zlama", .module = zlama }},
+        }),
+    });
+    b.installArtifact(exe);
+
+    const run = b.addRunArtifact(exe);
+    if (b.args) |args| run.addArgs(args);
+    b.step("run", "Run zlama").dependOn(&run.step);
+
+    const test_step = b.step("test", "Run all tests");
+    const unit = b.addTest(.{ .name = "unit", .root_module = zlama, .use_llvm = true });
+    test_step.dependOn(&b.addRunArtifact(unit).step);
+
+    for ([_][]const u8{ "gguf_damaged", "model_loading" }) |name| {
+        const module = b.createModule(.{
+            .root_source_file = b.path(b.fmt("tests/{s}.zig", .{name})),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zlama", .module = zlama }},
+        });
+        module.addOptions("test_options", test_options);
+        const t = b.addTest(.{ .name = name, .root_module = module, .use_llvm = true });
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+}
+
+/// The commit being built, with "-dirty" if the working tree differs from it. Untracked files count
+/// too, because a new source file changes the program as much as an edited one.
+fn gitCommit(b: *std.Build) []const u8 {
+    const root = b.pathFromRoot(".");
+    var code: u8 = undefined;
+    const head = b.runAllowFail(&.{ "git", "-C", root, "rev-parse", "HEAD" }, &code, .ignore) catch
+        return "unknown";
+    const changes = b.runAllowFail(&.{ "git", "-C", root, "status", "--porcelain" }, &code, .ignore) catch
+        return "unknown";
+    return b.fmt("{s}{s}", .{
+        std.mem.trim(u8, head, " \n"),
+        if (changes.len > 0) "-dirty" else "",
+    });
+}

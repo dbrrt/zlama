@@ -91,6 +91,8 @@ build.zig
 build.zig.zon
 src/
 ├── main.zig                 # Command dispatch
+├── root.zig                 # Module shared by the program and the tests
+├── Diagnostic.zig           # Readable error messages
 ├── cli/                     # generate.zig, bench.zig, verify.zig, args.zig
 ├── gguf.zig                 # File parsing and bounds checks
 ├── model.zig                # Qwen3 settings, tensor lookup, validation
@@ -108,7 +110,9 @@ src/
     └── kernels.zig          # Selection between them
 tests/
 ├── kernels_diff.zig         # SIMD against scalar
+├── gguf_builder.zig         # Writes small GGUF files for the tests
 ├── gguf_damaged.zig         # Generated damaged files
+├── model_loading.zig        # Tiny generated models and the target model
 ├── no_alloc.zig             # Generation with a failing allocator
 └── reference/               # Prompts and committed reference data
 tools/

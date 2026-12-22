@@ -1,0 +1,106 @@
+const std = @import("std");
+const zlama = @import("zlama");
+const args = zlama.args;
+const Diagnostic = zlama.Diagnostic;
+
+const usage =
+    \\Usage:
+    \\  zlama generate -m <file> (-p <text> | -f <file>) [options]
+    \\  zlama bench    -m <file> [options]
+    \\  zlama verify   -m <file> --reference <file> [options]
+    \\  zlama --help | --version
+    \\
+    \\All commands:
+    \\  -m, --model <file>        GGUF model file
+    \\  -t, --threads <n>         threads for generation, and for prompts unless -tb is set
+    \\  -tb, --threads-batch <n>  threads for prompt processing
+    \\  --scalar                  use only the scalar reference calculations
+    \\
+    \\generate:
+    \\  -p, --prompt <text>       prompt text
+    \\  -f, --file <file>         read the prompt from a file; - means standard input
+    \\  --chat                    send the prompt as a user message in the Qwen3 chat format
+    \\  --system <text>           system message; requires --chat
+    \\  -n, --max-tokens <n>      stop after this many tokens
+    \\  -c, --context <n>         context size in tokens (default: 4096, or the model's limit)
+    \\
+    \\bench:
+    \\  --prompt-tokens <n>       prompt length (default: 512; 0 skips the test)
+    \\  --gen-tokens <n>          generation length (default: 128; 0 skips the test)
+    \\  -r, --repetitions <n>     timed repetitions (default: 5)
+    \\  --json                    JSON output
+    \\
+    \\verify:
+    \\  --reference <file>        reference data for this model
+    \\  --only <id,id,...>        check only these prompts
+    \\
+;
+
+pub fn main(init: std.process.Init) u8 {
+    return @intFromEnum(run(init) catch |err| blk: {
+        std.debug.print("error: {t}\n", .{err});
+        break :blk args.ExitCode.failure;
+    });
+}
+
+fn run(init: std.process.Init) !args.ExitCode {
+    var diag: Diagnostic = .{};
+    const argv = try init.minimal.args.toSlice(init.arena.allocator());
+    const command_args = try init.arena.allocator().alloc([]const u8, argv.len -| 1);
+    for (command_args, 1..) |*arg, i| arg.* = argv[i];
+
+    const command = args.parse(command_args, &diag) catch {
+        std.debug.print("error: {s}\nRun 'zlama --help' for the options.\n", .{diag.message()});
+        return .usage;
+    };
+    switch (command) {
+        .help => try print(init.io, usage, .{}),
+        .version => try print(init.io, "zlama {s} ({s})\n", .{
+            zlama.build_options.version,
+            zlama.build_options.commit,
+        }),
+        inline .generate, .bench, .verify => |options, name| {
+            const code = try loadModel(init, options.model, &diag);
+            if (code != .success) {
+                std.debug.print("error: {s}\n", .{diag.message()});
+                return code;
+            }
+            std.debug.print("error: '{t}' is not implemented yet\n", .{name});
+            return .failure;
+        },
+    }
+    return .success;
+}
+
+/// Loads the model and prints a summary to standard error.
+fn loadModel(init: std.process.Init, path: []const u8, diag: *Diagnostic) !args.ExitCode {
+    const file = zlama.gguf.MappedFile.open(init.io, path, diag) catch |err| return switch (err) {
+        error.CannotReadModel => .failure,
+        error.MalformedModel => .bad_model,
+    };
+    defer file.close();
+    var model = zlama.model.Model.load(init.gpa, file.bytes, diag) catch |err| switch (err) {
+        error.MalformedModel, error.UnsupportedModel => return .bad_model,
+        error.OutOfMemory => return diag.fail(args.ExitCode.out_of_memory, "not enough memory to load the model", .{}),
+    };
+    defer model.deinit();
+
+    const s = model.settings;
+    std.debug.print(
+        "model: {d} layers, width {d}, {d} heads ({d} key/value), {d} tokens, {d} tensors, {d:.2} GiB\n",
+        .{
+            s.layers,                                                         s.width,
+            s.heads,                                                          s.kv_heads,
+            s.vocabulary,                                                     model.file.tensors.count(),
+            @as(f64, @floatFromInt(model.weightBytes())) / @as(f64, 1 << 30),
+        },
+    );
+    return .success;
+}
+
+fn print(io: std.Io, comptime fmt: []const u8, values: anytype) !void {
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.File.stdout().writer(io, &buffer);
+    try writer.interface.print(fmt, values);
+    try writer.interface.flush();
+}

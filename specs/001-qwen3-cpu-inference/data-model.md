@@ -10,7 +10,7 @@ A read-only mapping of a GGUF file. Nothing in it is trusted.
 | metadata count, tensor count | Number of entries | Must fit in the remaining file size |
 | metadata | Key, type, value | Lengths checked against the file end; unknown keys ignored; duplicate keys rejected |
 | tensors | Name, dimensions, format, offset | 1 to 4 dimensions; element count must not overflow; offset aligned; data inside the file; names unique |
-| alignment | `general.alignment`, default 32 | Power of two |
+| alignment | `general.alignment`, default 32 | Power of two, at least 8 |
 
 ## Model settings
 
@@ -48,7 +48,8 @@ Each tensor's shape must match the settings. Formats:
 | Q4_K | 256 | 144 |
 | Q6_K | 256 | 210 |
 
-Row length must be a multiple of the block size.
+Row length must be a multiple of the block size. A tensor that is not listed above is rejected, since
+ignoring it could change the output without notice.
 
 **Packed matrix**: 8 rows interleaved in 4-byte steps. It has the same values as its source, and a
 row count that is not a multiple of 8 leaves the last rows in the original layout.

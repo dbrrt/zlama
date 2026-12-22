@@ -1,0 +1,34 @@
+# zlama
+
+zlama is an LLM inference engine written in Zig. Its goal is to run Qwen3 models on the CPU at least
+as fast as [llama.cpp](https://github.com/ggml-org/llama.cpp), with the same output.
+
+**Status**: early development. zlama can read and check a Qwen3 GGUF file. It cannot generate text
+yet.
+
+## Requirements
+
+- Linux on x86-64 with AVX2
+- Zig 0.16.0
+
+## Build and test
+
+```sh
+zig build -Doptimize=ReleaseFast
+./zig-out/bin/zlama --help
+
+zig build test
+zig build test -Dtest-model=/path/to/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
+```
+
+Tests that need the model are skipped unless you give its path.
+
+`tools/reference/build.sh` fetches and builds the llama.cpp version that zlama is compared with. It
+needs CMake and a C++ compiler, and is only used for verification and benchmarks.
+
+## Project documents
+
+- [Constitution](.specify/memory/constitution.md): the rules the project follows
+- [Current feature](specs/001-qwen3-cpu-inference/spec.md), its
+  [plan](specs/001-qwen3-cpu-inference/plan.md) and
+  [tasks](specs/001-qwen3-cpu-inference/tasks.md)

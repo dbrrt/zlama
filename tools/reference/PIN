@@ -1,0 +1,5 @@
+# The llama.cpp version that zlama is compared with. Changing it means running the verification
+# and the baseline benchmarks again (see the project constitution).
+repository=https://github.com/ggml-org/llama.cpp
+tag=v1.2.0
+commit=7b923e60af99239b876f33c192b736623ab573cf
