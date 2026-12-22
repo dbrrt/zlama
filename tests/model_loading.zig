@@ -96,6 +96,71 @@ test "inconsistent models are explained" {
     try expectError(malformed, "tensor 'output_norm.weight' has shape { 9, 1, 1, 1 }, expected { 8, 1, 1, 1 }", comptime setTensor(vector("output_norm.weight", 9)));
 }
 
+/// The tiny model as a member of the Mistral 3 family, without query and key norms, with `extra`
+/// metadata that replaces entries of the same key.
+fn mistral(comptime extra: []const builder.Metadata) builder.File {
+    @setEvalBranchQuota(20_000);
+    comptime var list: []const builder.Metadata = extra;
+    const scaling = [_]builder.Metadata{
+        .{ .key = "mistral3.rope.scaling.type", .value = .{ .string = "yarn" } },
+        .{ .key = "mistral3.rope.scaling.factor", .value = .{ .f32 = 16 } },
+        .{ .key = "mistral3.rope.scaling.original_context_length", .value = .{ .u32 = 16 } },
+        .{ .key = "mistral3.rope.scaling.yarn_log_multiplier", .value = .{ .f32 = 1 } },
+        .{ .key = "mistral3.attention.temperature_scale", .value = .{ .f32 = 0.1 } },
+    };
+    inline for (metadata ++ scaling) |m| {
+        const renamed = comptime if (std.mem.startsWith(u8, m.key, "qwen3.")) "mistral3." ++ m.key["qwen3.".len..] else m.key;
+        const value: builder.MetadataValue = comptime if (std.mem.eql(u8, m.key, "general.architecture")) .{ .string = "mistral3" } else m.value;
+        comptime var replaced = false;
+        inline for (extra) |e| {
+            if (comptime std.mem.eql(u8, e.key, renamed)) replaced = true;
+        }
+        if (!replaced) list = list ++ .{builder.Metadata{ .key = renamed, .value = value }};
+    }
+    comptime var kept: []const builder.Tensor = &.{};
+    inline for (tensors) |t| {
+        if (!comptime (std.mem.endsWith(u8, t.name, "attn_q_norm.weight") or std.mem.endsWith(u8, t.name, "attn_k_norm.weight")))
+            kept = kept ++ .{t};
+    }
+    return .{ .metadata = list, .tensors = kept };
+}
+
+test "a small Mistral 3 model" {
+    const file = comptime mistral(&.{});
+    const bytes = try file.write(gpa);
+    defer gpa.free(bytes);
+    var diag: zlama.Diagnostic = .{};
+    errdefer std.debug.print("{s}\n", .{diag.message()});
+    var m: Model = try .load(gpa, bytes, &diag);
+    defer m.deinit();
+    try std.testing.expectEqual(.mistral3, m.settings.architecture);
+    try std.testing.expectEqual(null, m.layers[0].attn_q_norm);
+    try std.testing.expectEqual(0.1, m.settings.temperature_scale);
+    try std.testing.expectEqualDeep(zlama.model.PositionScaling{
+        .factor = 16,
+        .original_context = 16,
+        .beta_fast = 32,
+        .beta_slow = 1,
+        .log_multiplier = 1,
+    }, m.settings.position_scaling.?);
+}
+
+test "unsupported and inconsistent Mistral 3 models are explained" {
+    const unsupported = error.UnsupportedModel;
+    const malformed = error.MalformedModel;
+    const scaling = "mistral3.rope.scaling.";
+    try expectError(unsupported, "position scaling of type 'linear' is not supported; only 'yarn' is", comptime mistral(&.{.{ .key = scaling ++ "type", .value = .{ .string = "linear" } }}));
+    try expectError(unsupported, "position scaling ('mistral3.rope.scaling.yarn_ext_factor') is not supported", comptime mistral(&.{.{ .key = scaling ++ "yarn_ext_factor", .value = .{ .f32 = 1 } }}));
+    try expectError(unsupported, "a position scaling factor below 1 is not supported", comptime mistral(&.{.{ .key = scaling ++ "factor", .value = .{ .f32 = 0.5 } }}));
+    try expectError(malformed, "metadata 'mistral3.rope.scaling.factor' must be above zero", comptime mistral(&.{.{ .key = scaling ++ "factor", .value = .{ .f32 = std.math.inf(f32) } }}));
+    try expectError(malformed, "metadata 'mistral3.rope.scaling.original_context_length' is 0, outside 1 to 16777216", comptime mistral(&.{.{ .key = scaling ++ "original_context_length", .value = .{ .u32 = 0 } }}));
+    try expectError(malformed, "metadata 'mistral3.attention.temperature_scale' has the wrong type", comptime mistral(&.{.{ .key = "mistral3.attention.temperature_scale", .value = .{ .string = "0.1" } }}));
+    // Experts are named, not ignored.
+    const base = comptime mistral(&.{});
+    const experts: builder.File = .{ .metadata = base.metadata, .tensors = base.tensors ++ .{matrix("blk.0.ffn_gate_exps.weight", 8, 24)} };
+    try expectError(unsupported, "tensor 'blk.0.ffn_gate_exps.weight' is not part of a supported model", experts);
+}
+
 test "the target model" {
     const path = test_options.model_path orelse return error.SkipZigTest;
     var diag: zlama.Diagnostic = .{};

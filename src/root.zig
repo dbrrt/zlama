@@ -1,9 +1,10 @@
-//! zlama: Qwen3 text generation on the CPU.
+//! zlama: text generation on the CPU for Qwen3 and Ministral 3 models.
 
 pub const args = @import("cli/args.zig");
 pub const generate = @import("cli/generate.zig");
 pub const bench = @import("cli/bench.zig");
 pub const verify = @import("cli/verify.zig");
+pub const cpu = @import("cpu.zig");
 pub const formats = @import("kernels/formats.zig");
 pub const kernels = @import("kernels/kernels.zig");
 pub const scalar = @import("kernels/scalar.zig");

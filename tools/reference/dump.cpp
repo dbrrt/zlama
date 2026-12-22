@@ -7,7 +7,8 @@
 // shows how much llama.cpp differs from itself when it calculates in another way:
 //   DUMP_PLAIN=1  does not repack the weights
 //   DUMP_FLASH=1  uses the combined attention operation
-//   DUMP_BATCH=n  processes prompts in batches of n tokens instead of 512
+//   DUMP_BATCH=n  processes batches of n tokens instead of 512
+// Tokens that are known in advance are processed in batches too, which saves most of the time.
 
 #include "llama.h"
 #include "nlohmann/json.hpp"
@@ -92,18 +93,18 @@ int main(int argc, char ** argv) {
         llama_batch_ext * batch = llama_batch_ext_init(ctx);
 
         llama_pos position = 0;
-        auto process = [&](const llama_token * t, int n) {
+        auto process = [&](const llama_token * t, int n, bool every) {
             llama_batch_ext_clear(batch);
             for (int i = 0; i < n; i++, position++) {
                 const int index = llama_batch_ext_add_token(batch, 0, t[i]);
                 if (index < 0) fail("cannot add a token");
                 llama_batch_ext_set_pos(batch, index, &position);
             }
-            llama_batch_ext_set_output_logits(batch, n - 1, true);
+            for (int i = every ? 0 : n - 1; i < n; i++) llama_batch_ext_set_output_logits(batch, i, true);
             if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) fail("processing failed");
         };
         for (int at = 0; at < count; at += batch_size) {
-            process(tokens.data() + at, std::min(batch_size, count - at));
+            process(tokens.data() + at, std::min(batch_size, count - at), false);
         }
 
         std::vector<llama_token> given;
@@ -112,8 +113,11 @@ int main(int argc, char ** argv) {
         json output = json::array();
         json top = json::array();
         std::vector<int> order(vocab_size);
+        // The index in the last batch of the scores to read next, and the number of tokens in it.
+        int index = -1;
+        int processed = 0;
         for (int i = 0; i < positions; i++) {
-            const float * scores = llama_get_logits_ith(ctx, -1);
+            const float * scores = llama_get_logits_ith(ctx, index);
             std::iota(order.begin(), order.end(), 0);
             std::partial_sort(order.begin(), order.begin() + top_k, order.end(), [&](int a, int b) {
                 return scores[a] != scores[b] ? scores[a] > scores[b] : a < b;
@@ -128,7 +132,12 @@ int main(int argc, char ** argv) {
             const llama_token next = given.empty() ? order[0] : given[i];
             output.push_back(next);
             if (llama_vocab_is_eog(vocab, next)) break;
-            if (i + 1 < positions) process(&next, 1);
+            if (i + 1 == positions) break;
+            if (++index >= processed) {
+                processed = given.empty() ? 1 : std::min(batch_size, positions - 1 - i);
+                process(given.empty() ? &next : &given[i], processed, true);
+                index = 0;
+            }
         }
 
         entry["prompt_tokens"] = tokens;

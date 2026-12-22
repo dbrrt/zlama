@@ -53,6 +53,10 @@ fn run(init: std.process.Init) !args.ExitCode {
         std.debug.print("error: {s}\nRun 'zlama --help' for the options.\n", .{diag.message()});
         return .usage;
     };
+    if (zlama.cpu.missingFeature()) |name| {
+        std.debug.print("error: this program was built for a processor with {s}, which is not available here; build it on this machine\n", .{name});
+        return .failure;
+    }
     switch (command) {
         .help => try print(init.io, usage, .{}),
         .version => try print(init.io, "zlama {s} ({s})\n", .{
@@ -79,10 +83,6 @@ fn run(init: std.process.Init) !args.ExitCode {
             return code;
         },
     }
-    return .success;
-}
-
-fn notImplemented(_: std.Io, _: std.mem.Allocator, _: anytype, _: *zlama.model.Model, _: *Diagnostic) !args.ExitCode {
     return .success;
 }
 
