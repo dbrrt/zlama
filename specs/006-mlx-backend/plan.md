@@ -22,9 +22,15 @@ Read from the source, unless stated otherwise.
   same `process` as the CPU engine, so the commands share their code.
 - The whole pass over the layers is one MLX graph. Single operations sent to the GPU would be slow.
 - The embedding is looked up on the CPU, from the mapped file.
-- **Q6_K**: rounded to 8 bits in groups of 32. The error is at most 1/510 of the range of a group, and the
-  tensors grow from 6.6 to 9 or 10 bits for each value. Alternatives to measure on the Mac:
-  a Metal kernel of our own for groups of 16, or F16 weights.
+- **Q6_K**: stored as plain numbers in the chosen precision, so 16 bits for each value instead of 6.6. Results
+  for Qwen3 4B Q4_K_M in F16 on the M4 Pro (`verify`; `bench` with 256 and 64 tokens, 3 repetitions):
+
+  | Q6_K weights | Mismatches | Score difference (limit 0.048) | Prompt | Generation |
+  |---|---|---|---|---|
+  | rounded to 8 bits in groups of 32 | 4 | 0.063, fails | 695 tokens/s | 72 tokens/s |
+  | F16 | 0 | 0.027, passes | 628 tokens/s | 58 tokens/s |
+
+  Not tried yet: a Metal kernel of our own for groups of 16, which would keep the exact 6.6 bits.
 - **Precision**: F16 between the weights by default, F32 with `--mlx-precision f32`. The cache is always F16.
 - **Memory check**: against `max_recommended_working_set_size`, less what MLX already holds. The temporary
   buffers of a graph are not counted. Without Metal, MLX reports no limit and nothing is checked.

@@ -1,7 +1,7 @@
 # Quickstart: MLX Backend on a Mac
 
 Everything runs from the root of the repository. `$MODEL` is Qwen3-4B-Instruct-2507 Q4_K_M.
-None of this has been run on a Mac yet.
+Run on a Mac mini M4 Pro on 2026-12-22. Zig 0.16.0 comes from ziglang.org, because Homebrew has a newer one.
 
 ```sh
 brew install mlx mlx-c cmake jq

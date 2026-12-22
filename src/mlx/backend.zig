@@ -285,38 +285,57 @@ const Loader = struct {
     diag: *Diagnostic,
     threads: usize,
     buffers: convert.Buffers,
+    /// One row for each thread.
+    rows: []f32,
+    longest_row: usize,
 
     fn init(gpa: std.mem.Allocator, engine: *Engine, diag: *Diagnostic) Error!Loader {
-        var bytes: usize = 0;
-        var groups: usize = 0;
+        var sizes: Sizes = .{ .precision = engine.precision };
         for (engine.model.layers) |*layer| inline for (@typeInfo(model_file.Layer).@"struct".fields) |field| {
-            if (field.type == model_file.Matrix) grow(@field(layer, field.name), &bytes, &groups);
+            if (field.type == model_file.Matrix) sizes.grow(@field(layer, field.name));
         };
-        grow(engine.model.output, &bytes, &groups);
-        const values = try gpa.alloc(u8, bytes);
+        sizes.grow(engine.model.output);
+        const threads = @min(max_threads, std.Thread.getCpuCount() catch 1);
+        const values = try gpa.alignedAlloc(u8, .of(f32), sizes.bytes);
         errdefer gpa.free(values);
-        const scales = try gpa.alloc(f32, groups);
+        const scales = try gpa.alloc(f32, sizes.groups);
         errdefer gpa.free(scales);
+        const biases = try gpa.alloc(f32, sizes.groups);
+        errdefer gpa.free(biases);
         return .{
             .engine = engine,
             .diag = diag,
-            .threads = @min(max_threads, std.Thread.getCpuCount() catch 1),
-            .buffers = .{ .values = values, .scales = scales, .biases = try gpa.alloc(f32, groups) },
+            .threads = threads,
+            .buffers = .{ .values = values, .scales = scales, .biases = biases },
+            .rows = try gpa.alloc(f32, threads * sizes.longest_row),
+            .longest_row = sizes.longest_row,
         };
     }
 
     const max_threads = 16;
 
-    fn grow(m: model_file.Matrix, bytes: *usize, groups: *usize) void {
-        if (convert.bitsFor(m.format) == null) return;
-        bytes.* = @max(bytes.*, convert.Buffers.valueBytes(m));
-        groups.* = @max(groups.*, convert.Buffers.groups(m));
-    }
+    const Sizes = struct {
+        precision: Precision,
+        bytes: usize = 0,
+        groups: usize = 0,
+        longest_row: usize = 0,
+
+        fn grow(s: *Sizes, m: model_file.Matrix) void {
+            if (convert.bitsFor(m.format) == null) {
+                s.bytes = @max(s.bytes, @as(usize, m.rows) * m.cols * s.precision.bytes());
+                s.longest_row = @max(s.longest_row, m.cols);
+            } else {
+                s.bytes = @max(s.bytes, convert.Buffers.valueBytes(m));
+                s.groups = @max(s.groups, convert.Buffers.groups(m));
+            }
+        }
+    };
 
     fn deinit(l: *Loader, gpa: std.mem.Allocator) void {
-        gpa.free(l.buffers.values);
+        gpa.free(@as([]align(@alignOf(f32)) u8, @alignCast(l.buffers.values)));
         gpa.free(l.buffers.scales);
         gpa.free(l.buffers.biases);
+        gpa.free(l.rows);
     }
 
     /// Copies `data` and converts it to `wanted`. The engine frees the result.
@@ -347,34 +366,14 @@ const Loader = struct {
         const rows: c_int = @intCast(m.rows);
         const cols: c_int = @intCast(m.cols);
         const dtype = l.engine.precision.dtype();
+        l.fill(m);
         const bits = convert.bitsFor(m.format) orelse {
-            const plain = try l.array(m.data, &.{ rows, cols }, c.MLX_FLOAT32, dtype);
+            const size = @as(usize, m.rows) * m.cols * l.engine.precision.bytes();
+            const plain = try l.array(l.buffers.values[0..size], &.{ rows, cols }, dtype, dtype);
             var g: Graph = .{ .stream = l.engine.stream };
             defer g.release();
             return .{ .values = try l.finish(&g, g.op(c.mlx_transpose, .{plain})) };
         };
-        const Work = struct {
-            matrix: model_file.Matrix,
-            out: convert.Buffers,
-            next: std.atomic.Value(usize) = .init(0),
-
-            const piece = 32;
-
-            fn run(w: *@This()) void {
-                while (true) {
-                    const begin = w.next.fetchAdd(piece, .monotonic);
-                    if (begin >= w.matrix.rows) return;
-                    convert.convertRows(w.matrix, w.out, begin, @min(begin + piece, w.matrix.rows));
-                }
-            }
-        };
-        var work: Work = .{ .matrix = m, .out = l.buffers };
-        var started: [max_threads]std.Thread = undefined;
-        var count: usize = 0;
-        while (count + 1 < l.threads) : (count += 1) started[count] = std.Thread.spawn(.{}, Work.run, .{&work}) catch break;
-        work.run();
-        for (started[0..count]) |t| t.join();
-
         const groups = [_]c_int{ rows, @divExact(cols, convert.group) };
         const count_groups = convert.Buffers.groups(m);
         return .{
@@ -383,6 +382,48 @@ const Loader = struct {
             .biases = try l.array(std.mem.sliceAsBytes(l.buffers.biases[0..count_groups]), &groups, c.MLX_FLOAT32, dtype),
             .bits = bits,
         };
+    }
+
+    /// Converts `m` into `buffers`: to MLX's form, or to plain numbers of the engine's precision.
+    fn fill(l: *Loader, m: model_file.Matrix) void {
+        const Work = struct {
+            matrix: model_file.Matrix,
+            loader: *Loader,
+            next: std.atomic.Value(usize) = .init(0),
+
+            const piece = 32;
+
+            fn run(w: *@This(), thread: usize) void {
+                while (true) {
+                    const begin = w.next.fetchAdd(piece, .monotonic);
+                    if (begin >= w.matrix.rows) return;
+                    const end = @min(begin + piece, w.matrix.rows);
+                    const out = w.loader.buffers;
+                    if (convert.bitsFor(w.matrix.format) != null) {
+                        convert.convertRows(w.matrix, out, begin, end);
+                    } else switch (w.loader.engine.precision) {
+                        .f16 => w.decode(f16, thread, begin, end),
+                        .f32 => w.decode(f32, thread, begin, end),
+                    }
+                }
+            }
+
+            fn decode(w: *@This(), comptime T: type, thread: usize, begin: usize, end: usize) void {
+                const cols = w.matrix.cols;
+                const all: []T = @alignCast(std.mem.bytesAsSlice(T, w.loader.buffers.values));
+                const row = w.loader.rows[thread * w.loader.longest_row ..][0..cols];
+                for (begin..end) |index| {
+                    decodeRow(w.matrix, index, row);
+                    for (all[index * cols ..][0..cols], row) |*to, value| to.* = @floatCast(value);
+                }
+            }
+        };
+        var work: Work = .{ .matrix = m, .loader = l };
+        var started: [max_threads]std.Thread = undefined;
+        var count: usize = 0;
+        while (count + 1 < l.threads) : (count += 1) started[count] = std.Thread.spawn(.{}, Work.run, .{ &work, count + 1 }) catch break;
+        work.run(0);
+        for (started[0..count]) |t| t.join();
     }
 };
 

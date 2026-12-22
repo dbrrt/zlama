@@ -28,7 +28,7 @@ A developer compares the speed with llama.cpp's Metal backend on the same Mac.
 
 - **FR-001**: The backend MUST be off by default, and a build without it MUST NOT need MLX.
 - **FR-002**: The backend MUST run Qwen3 and Mistral 3 files in every format that the CPU engine reads.
-- **FR-003**: Weights MUST keep their exact values, except Q6_K, whose error MUST be documented and tested.
+- **FR-003**: Weights MUST keep their exact values, except that Q6_K MAY be rounded to the chosen precision.
 - **FR-004**: The weights and the whole key/value cache MUST be reserved before the first token.
 - **FR-005**: Errors from MLX MUST be reported as messages, and MUST NOT end the program abruptly.
 - **FR-006**: The CPU core MUST also build and run on macOS, at least with the scalar kernels.
@@ -43,4 +43,12 @@ A developer compares the speed with llama.cpp's Metal backend on the same Mac.
 - **SC-002**: `zlama verify --backend mlx` has no mismatches for Qwen3 4B Q4_K_M, with limits measured from
   llama.cpp's Metal backend.
 - **SC-003**: The target speed is set from a measured baseline of llama.cpp with Metal on the M4 Pro.
-  *Baseline: not measured yet.*
+  *Baseline (2026-12-22, `tools/compare_mlx.sh`, Qwen3 4B Q4_K_M, 512 prompt and 128 generated tokens, 3 rounds of
+  3 repetitions, MLX 0.33.0, mlx-c 0.8.0, llama.cpp 7b923e60, other programs were running):*
+
+  | | llama.cpp Metal | zlama MLX F16 | Ratio |
+  |---|---|---|---|
+  | Prompt | 659.81 ± 4.58 tokens/s | 677.00 ± 5.70 tokens/s | 1.026 |
+  | Generation | 77.51 ± 0.83 tokens/s | 58.35 ± 0.65 tokens/s | 0.753 |
+
+  *Target: not decided yet.*

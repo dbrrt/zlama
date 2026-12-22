@@ -67,9 +67,8 @@ test "MLX gives the scores of the exact weights" {
         const format, const id = case;
         for ([_]zlama.mlx.Precision{ .f32, .f16 }) |precision| {
             // The largest scores are about 2. The largest differences seen are 0.0014 in F32, from the
-            // F16 cache and different roundings, 0.007 in F16, and 0.029 for Q6_K, whose weights
-            // are rounded to 8 bits.
-            const limit: f32 = if (format == .q6_k) 0.05 else switch (precision) {
+            // F16 cache and different roundings, and 0.007 in F16.
+            const limit: f32 = switch (precision) {
                 .f32 => 0.003,
                 .f16 => 0.015,
             };
@@ -120,15 +119,18 @@ test "the cache keeps its memory" {
     const places = try arena.allocator().alloc([*c]const u16, s.caches.len);
     for (places, s.caches) |*place, cache| place.* = c.mlx_array_data_uint16(cache);
     _ = try s.process(&.{ 1, 2, 3 });
-    var before: usize = 0;
-    try std.testing.expectEqual(0, c.mlx_get_active_memory(&before));
+    const before = try settledMemory(&engine);
     for (0..90) |i| _ = try s.process(&.{@intCast(i)});
-    var after: usize = 0;
-    try std.testing.expectEqual(0, c.mlx_get_active_memory(&after));
-
-    try std.testing.expectEqual(before, after);
+    try std.testing.expectEqual(before, try settledMemory(&engine));
     // A copy for every token would be at another place.
     for (places, s.caches) |place, cache| try std.testing.expectEqual(place, c.mlx_array_data_uint16(cache));
+}
+
+/// Metal gives back the buffers of a graph only after its last command has ended, which can be later
+/// than the result.
+fn settledMemory(engine: *const zlama.mlx.Engine) !u64 {
+    try std.testing.expectEqual(0, zlama.mlx.c.mlx_synchronize(engine.stream));
+    return activeMemory();
 }
 
 fn activeMemory() !u64 {

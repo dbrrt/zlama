@@ -4,6 +4,7 @@ const std = @import("std");
 const args = @import("args.zig");
 const build_options = @import("build_options");
 const Diagnostic = @import("../Diagnostic.zig");
+const gib = @import("../session.zig").gib;
 const Model = @import("../model.zig").Model;
 
 pub const available = build_options.mlx;
@@ -20,7 +21,9 @@ pub fn open(gpa: std.mem.Allocator, model: *const Model, precision: ?args.MlxPre
     const engine: backend.Engine = try .init(gpa, model, switch (precision orelse .f16) {
         inline else => |p| @field(backend.Precision, @tagName(p)),
     }, diag);
-    std.debug.print("backend: MLX on {s}, {t}\n\n", .{ engine.deviceName(), engine.precision });
+    std.debug.print("backend: MLX on {s}, {t}, {d:.2} GiB of weights\n\n", .{
+        engine.deviceName(), engine.precision, gib(backend.Engine.weightBytes(model, engine.precision)),
+    });
     return engine;
 }
 

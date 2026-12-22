@@ -29,8 +29,8 @@ needs CMake and a C++ compiler, and is only used for verification and benchmarks
 ### MLX backend (experimental)
 
 On a Mac, [MLX](https://github.com/ml-explore/mlx) can run the model on the GPU. This needs
-[mlx-c](https://github.com/ml-explore/mlx-c), for example from Homebrew. It has only been tested with MLX's
-CPU mode on Linux so far, not on a Mac.
+[mlx-c](https://github.com/ml-explore/mlx-c), for example from Homebrew. It has been verified
+against llama.cpp on an M4 Pro with Qwen3 4B Q4_K_M.
 
 ```sh
 brew install mlx-c
