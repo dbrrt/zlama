@@ -34,7 +34,10 @@ error.
 | `--draft-model <file>` | none | Smaller model with the same vocabulary that proposes tokens |
 | `--draft-tokens <n>` | 4 | Most tokens that the draft model proposes at once |
 | `--draft-min-probability <percent>` | 60 | The draft model stops proposing below this probability |
-| `--lookup-tokens <n>` | 8 | Most tokens to propose from a repeat in the text so far; 0 turns this off |
+| `--lookup-tokens <n>` | 8, or 7 with `--backend mlx` | Most tokens to propose from a repeat in the text so far; 0 turns this off |
+
+Proposed tokens change only the speed on the CPU. With `--backend mlx`, a batch is calculated by other kernels
+than a single token, so another token can be chosen where two scores are almost equal.
 
 Exactly one of `-p` and `-f` is required. Without `--chat`, the prompt is sent unchanged and special
 tokens in it are recognised, as `llama-completion` does. With `--chat`, special tokens inside the

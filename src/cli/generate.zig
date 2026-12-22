@@ -34,8 +34,9 @@ const default_draft_tokens = 4;
 /// In percent. Without a limit, most proposals for prose are wrong and cost more than they save.
 const default_min_probability = 60;
 const default_lookup_tokens = 8;
-/// With MLX, repeats are only looked up on request, until their effect on Metal is measured.
-const default_mlx_lookup_tokens = 0;
+/// With the last token, these are as many as the Metal kernels for Q6_K multiply directly
+/// (`max_direct` in src/mlx/q6k.zig). One more is much slower; see specs/006-mlx-backend/plan.md.
+const default_mlx_lookup_tokens = 7;
 
 const StopReason = enum { end, limit, context, interrupted };
 

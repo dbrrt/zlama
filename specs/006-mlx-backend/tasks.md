@@ -25,9 +25,10 @@ The commands are in [quickstart.md](./quickstart.md).
 - [X] T017 Verify Ministral 3 3B Q4_K_M on Metal in F16 and F32
 - [X] T012 Test that the cache is updated in place and that memory does not grow (in `tests/mlx.zig`; passes on
   the CPU, and T006 repeats it on Metal)
-- [ ] T014 If the CPU's share of the time matters, choose the next token on the GPU, so that the next graph can be
-  built while the GPU works
+- [X] T014 If the CPU's share of the time matters, choose the next token on the GPU, so that the next graph can be
+  built while the GPU works (measured: it does not matter, so nothing was changed; see `plan.md`)
 
 ## Afterwards
 
-- [ ] T015 Support `--draft-model` with MLX once feature 004 is merged
+- [X] T015 Support `--draft-model` with MLX once feature 004 is merged (it makes prose slower; see `plan.md`)
+- [X] T018 Support `--lookup-tokens` with MLX, and measure whether it should be on by default (it is, with 7)

@@ -25,13 +25,14 @@ const usage =
     \\  --system <text>           system message; requires --chat
     \\  -n, --max-tokens <n>      stop after this many tokens
     \\  -c, --context <n>         context size in tokens (default: 4096, or the model's limit)
-    \\  --draft-model <file>      smaller model with the same vocabulary that proposes tokens; it changes
-    \\                            only the speed
+    \\  --draft-model <file>      smaller model with the same vocabulary that proposes tokens
     \\  --draft-tokens <n>        most tokens to propose at once (default: 4)
     \\  --draft-min-probability <percent>
     \\                            stop proposing below this probability (default: 60)
-    \\  --lookup-tokens <n>       most tokens to propose from a repeat in the text; changes only the
-    \\                            speed (default: 8; 0 turns it off)
+    \\  --lookup-tokens <n>       most tokens to propose from a repeat in the text (default: 8, or 7 with
+    \\                            --backend mlx; 0 turns it off)
+    \\  Proposals change only the speed. With --backend mlx, they can also change a token where two are
+    \\  almost equally good.
     \\
     \\bench:
     \\  --prompt-tokens <n>       prompt length (default: 512; 0 skips the test)
