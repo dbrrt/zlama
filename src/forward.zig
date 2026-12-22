@@ -195,7 +195,7 @@ const Heads = struct {
                     q.* *= temperature;
                 };
                 // The reference also rounds the query to F16 before comparing it with the keys.
-                {}
+                for (query) |*q| q.* = @as(f16, @floatCast(q.*));
             }
         }
     }
