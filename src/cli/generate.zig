@@ -4,6 +4,7 @@ const std = @import("std");
 const args = @import("args.zig");
 const chat = @import("../chat.zig");
 const Diagnostic = @import("../Diagnostic.zig");
+const mlx = @import("mlx.zig");
 const Model = @import("../model.zig").Model;
 const runtime = @import("../runtime.zig");
 const session = @import("../session.zig");
@@ -54,6 +55,15 @@ pub fn run(
         try vocabulary.encode(gpa, text, .recognise, &prompt);
     }
 
+    if (options.backend == .mlx) {
+        if (!mlx.available) return mlx.missing(diag);
+        var engine = mlx.open(gpa, model, options.mlx_precision, diag) catch |err| return mlx.exitCode(err);
+        defer engine.deinit();
+        var s = mlx.backend.Session.init(gpa, &engine, .{ .context = options.context, .cancel = &interrupted }, diag) catch |err| return mlx.exitCode(err);
+        defer s.deinit();
+        return answer(io, &s, &vocabulary, prompt.items, options.max_tokens, diag);
+    }
+
     var engine = runtime.Runtime.init(io, gpa, model, .{
         .threads = options.threads,
         .threads_batch = options.threads_batch,
@@ -76,10 +86,22 @@ pub fn run(
         error.OutOfMemory => .out_of_memory,
     };
     defer s.deinit(gpa);
-    if (prompt.items.len > s.context)
-        return diag.fail(args.ExitCode.out_of_memory, "the prompt has {d} tokens, which do not fit in the context of {d}", .{ prompt.items.len, s.context });
+    return answer(io, &s, &vocabulary, prompt.items, options.max_tokens, diag);
+}
 
-    // Nothing below this line allocates memory.
+/// Processes the prompt, prints what follows it, and then the speed. `s` is a session of any backend.
+fn answer(
+    io: std.Io,
+    s: anytype,
+    vocabulary: *const tokenizer.Tokenizer,
+    prompt: []const Token,
+    max_tokens: ?u32,
+    diag: *Diagnostic,
+) !args.ExitCode {
+    if (prompt.len > s.context)
+        return diag.fail(args.ExitCode.out_of_memory, "the prompt has {d} tokens, which do not fit in the context of {d}", .{ prompt.len, s.context });
+
+    // Nothing below this line allocates memory, except inside MLX.
     var buffer: [4096]u8 = undefined;
     var file_writer = std.Io.File.stdout().writer(io, &buffer);
     const out = &file_writer.interface;
@@ -88,7 +110,7 @@ pub fn run(
     const start = std.Io.Clock.awake.now(io);
     var prompt_time: std.Io.Duration = .zero;
     var count: u32 = 0;
-    const reason = generate(io, &s, &vocabulary, prompt.items, options.max_tokens, out, start, &prompt_time, &count) catch |err| switch (err) {
+    const reason = generate(io, s, vocabulary, prompt, max_tokens, out, start, &prompt_time, &count) catch |err| switch (err) {
         error.Interrupted => StopReason.interrupted,
         else => return err,
     };
@@ -96,8 +118,8 @@ pub fn run(
     const total = start.untilNow(io, .awake);
 
     // The first new token comes from processing the prompt, so it does not count as generated.
-    std.debug.print("\n\nstopped: {t}\nprompt: {d} tokens", .{ reason, prompt.items.len });
-    printSpeed(prompt.items.len, prompt_time);
+    std.debug.print("\n\nstopped: {t}\nprompt: {d} tokens", .{ reason, prompt.len });
+    printSpeed(prompt.len, prompt_time);
     std.debug.print("\ngenerated: {d} tokens", .{count});
     if (prompt_time.nanoseconds > 0)
         printSpeed(count -| 1, .{ .nanoseconds = total.nanoseconds - prompt_time.nanoseconds });
@@ -107,7 +129,7 @@ pub fn run(
 
 fn generate(
     io: std.Io,
-    s: *session.Session,
+    s: anytype,
     vocabulary: *const tokenizer.Tokenizer,
     prompt: []const Token,
     max_tokens: ?u32,

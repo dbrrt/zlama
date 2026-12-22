@@ -8,7 +8,7 @@ yet.
 
 ## Requirements
 
-- Linux on x86-64 with AVX2
+- Linux on x86-64 with AVX2; or macOS on Apple Silicon, where only the MLX backend is meant to be fast
 - Zig 0.16.0
 
 ## Build and test
@@ -25,6 +25,18 @@ Tests that need the model are skipped unless you give its path.
 
 `tools/reference/build.sh` fetches and builds the llama.cpp version that zlama is compared with. It
 needs CMake and a C++ compiler, and is only used for verification and benchmarks.
+
+### MLX backend (experimental)
+
+On a Mac, [MLX](https://github.com/ml-explore/mlx) can run the model on the GPU. This needs
+[mlx-c](https://github.com/ml-explore/mlx-c), for example from Homebrew. It has only been tested with MLX's
+CPU mode on Linux so far, not on a Mac.
+
+```sh
+brew install mlx-c
+zig build -Doptimize=ReleaseFast -Dmlx=/opt/homebrew
+./zig-out/bin/zlama generate --backend mlx -m <file> -p <text>
+```
 
 ## Project documents
 

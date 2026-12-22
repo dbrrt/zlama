@@ -7,6 +7,7 @@
 // shows how much llama.cpp differs from itself when it calculates in another way:
 //   DUMP_PLAIN=1  does not repack the weights
 //   DUMP_FLASH=1  uses the combined attention operation
+//   DUMP_GPU=1    calculates on the GPU, if llama.cpp was built for one (Metal on a Mac)
 //   DUMP_BATCH=n  processes batches of n tokens instead of 512
 // Tokens that are known in advance are processed in batches too, which saves most of the time.
 
@@ -48,7 +49,7 @@ int main(int argc, char ** argv) {
     if (getenv("DUMP_BATCH")) batch_size = std::stoi(getenv("DUMP_BATCH"));
     llama_backend_init();
     llama_model_params model_params = llama_model_default_params();
-    model_params.n_gpu_layers = 0;
+    model_params.n_gpu_layers = getenv("DUMP_GPU") ? -1 : 0;
     model_params.use_extra_bufts = !plain;
     llama_model * model = llama_model_load_from_file(argv[1], model_params);
     if (!model) fail("cannot load the model");

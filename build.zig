@@ -10,7 +10,14 @@ pub fn build(b: *std.Build) void {
         "Path to Qwen3-4B-Instruct-2507 Q4_K_M; tests that need it are skipped without it",
     );
 
+    const mlx_prefix = b.option(
+        []const u8,
+        "mlx",
+        "Add the MLX backend, using the mlx-c installed at this prefix, such as /opt/homebrew",
+    );
+
     const options = b.addOptions();
+    options.addOption(bool, "mlx", mlx_prefix != null);
     options.addOption([]const u8, "version", zon.version);
     options.addOption([]const u8, "commit", gitCommit(b));
 
@@ -23,6 +30,21 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     zlama.addOptions("build_options", options);
+    if (mlx_prefix) |prefix| {
+        const include: std.Build.LazyPath = .{ .cwd_relative = b.pathJoin(&.{ prefix, "include" }) };
+        const lib: std.Build.LazyPath = .{ .cwd_relative = b.pathJoin(&.{ prefix, "lib" }) };
+        const header = b.addTranslateC(.{
+            .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ prefix, "include/mlx/c/mlx.h" }) },
+            .target = target,
+            .optimize = optimize,
+        });
+        header.addIncludePath(include);
+        zlama.addImport("mlx_c", header.createModule());
+        zlama.addLibraryPath(lib);
+        zlama.addRPath(lib);
+        zlama.linkSystemLibrary("mlxc", .{});
+        zlama.link_libc = true;
+    }
 
     // Zig's own x86-64 backend cannot assemble the AVX-VNNI instructions that the kernels use, so
     // every artifact is built with LLVM, including debug and test builds.
@@ -43,10 +65,13 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run zlama").dependOn(&run.step);
 
     const test_step = b.step("test", "Run all tests");
+    // No test runs the program itself, so at least compile it.
+    test_step.dependOn(&exe.step);
     const unit = b.addTest(.{ .name = "unit", .root_module = zlama, .use_llvm = true });
     test_step.dependOn(&b.addRunArtifact(unit).step);
 
-    for ([_][]const u8{ "gguf_damaged", "model_loading", "no_alloc", "vocabulary", "kernels_diff", "engine" }) |name| {
+    const names = [_][]const u8{ "gguf_damaged", "model_loading", "no_alloc", "vocabulary", "kernels_diff", "engine", "mlx" };
+    for (names[0 .. names.len - @intFromBool(mlx_prefix == null)]) |name| {
         const module = b.createModule(.{
             .root_source_file = b.path(b.fmt("tests/{s}.zig", .{name})),
             .target = target,

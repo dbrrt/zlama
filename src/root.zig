@@ -15,6 +15,9 @@ pub const chat = @import("chat.zig");
 pub const pack = @import("pack.zig");
 pub const threads = @import("threads.zig");
 pub const runtime = @import("runtime.zig");
+/// Only part of builds with `-Dmlx`.
+pub const mlx = if (build_options.mlx) @import("mlx/backend.zig") else struct {};
+pub const mlx_convert = @import("mlx/convert.zig");
 pub const session = @import("session.zig");
 pub const Diagnostic = @import("Diagnostic.zig");
 pub const build_options = @import("build_options");

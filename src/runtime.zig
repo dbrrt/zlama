@@ -63,7 +63,7 @@ fn packModel(io: std.Io, model: *Model, pool: *threads.Pool, diag: *Diagnostic) 
     const memory = std.posix.mmap(null, total, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch
         return diag.fail(error.OutOfMemory, "cannot reserve {d:.2} GiB for the weights", .{gib(total)});
     // Large pages save address lookups. Without them everything still works.
-    std.posix.madvise(memory.ptr, memory.len, std.posix.MADV.HUGEPAGE) catch {};
+    if (@hasDecl(std.posix.MADV, "HUGEPAGE")) std.posix.madvise(memory.ptr, memory.len, std.posix.MADV.HUGEPAGE) catch {};
 
     const Work = struct {
         matrix: Matrix,

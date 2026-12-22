@@ -15,6 +15,8 @@ const usage =
     \\  -t, --threads <n>         threads for generation, and for prompts unless -tb is set
     \\  -tb, --threads-batch <n>  threads for prompt processing
     \\  --scalar                  use only the scalar reference calculations
+    \\  --backend <cpu|mlx>       what does the calculations (default: cpu); mlx needs a build with -Dmlx
+    \\  --mlx-precision <f16|f32> type of the numbers between the weights (default: f16)
     \\
     \\generate:
     \\  -p, --prompt <text>       prompt text
@@ -107,6 +109,8 @@ fn withModel(init: std.process.Init, options: anytype, diag: *Diagnostic, comman
     const result: anyerror!args.ExitCode = command(init.io, init.gpa, options, &model, diag);
     return result catch |err| switch (err) {
         error.MalformedModel, error.UnsupportedModel, error.OutOfMemory => |e| modelError(e, diag),
+        // Explained in `diag`.
+        error.BackendFailed => .failure,
         else => return err,
     };
 }

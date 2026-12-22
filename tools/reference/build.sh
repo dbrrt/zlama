@@ -32,14 +32,24 @@ if [[ -n $("${git[@]}" status --porcelain) ]]; then
     exit 1
 fi
 
+options=()
+if [[ $(uname) == Darwin ]]; then
+    # Metal is on by default there. Apple's compiler has no OpenMP, and BLAS is not used on the GPU.
+    options=(-DGGML_OPENMP=OFF -DGGML_BLAS=OFF)
+    jobs=$(sysctl -n hw.ncpu)
+else
+    jobs=$(nproc)
+fi
+
 cmake -S "$source_dir" -B "$build_dir" \
     -DCMAKE_BUILD_TYPE=Release \
     -DGGML_NATIVE=ON \
     -DBUILD_SHARED_LIBS=OFF \
     -DLLAMA_CURL=OFF \
     -DLLAMA_BUILD_TESTS=OFF \
-    -DLLAMA_BUILD_SERVER=OFF
-cmake --build "$build_dir" --parallel "$(nproc)" \
+    -DLLAMA_BUILD_SERVER=OFF \
+    ${options[@]+"${options[@]}"}
+cmake --build "$build_dir" --parallel "$jobs" \
     --target llama-bench llama-tokenize llama-completion
 
 echo "llama.cpp $commit is ready in $build_dir/bin"

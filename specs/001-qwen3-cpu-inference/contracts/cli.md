@@ -18,6 +18,8 @@ error.
 | `-t, --threads <n>` | chosen from the core types | Threads for generation, and for prompts unless `-tb` is set |
 | `-tb, --threads-batch <n>` | chosen from the core types | Threads for prompt processing |
 | `--scalar` | off | Use only the scalar reference calculations |
+| `--backend <cpu\|mlx>` | `cpu` | What does the calculations; `mlx` needs a build with `-Dmlx` (feature 006) |
+| `--mlx-precision <f16\|f32>` | `f16` | Type of the numbers between the weights; requires `--backend mlx` |
 
 ## `generate`
 
@@ -52,6 +54,7 @@ JSON output is one object:
 {
   "zlama_commit": "…", "build_mode": "ReleaseFast", "cpu_features": ["avx2", "avxvnni"],
   "cpu": "…", "model_file": "…", "model_bytes": 0, "scalar": false,
+  "backend": "cpu",
   "tests": [
     {"kind": "prompt", "tokens": 512, "threads": 14, "tokens_per_second": [0.0],
      "mean": 0.0, "stddev": 0.0}

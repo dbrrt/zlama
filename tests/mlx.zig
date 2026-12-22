@@ -1,0 +1,190 @@
+//! The MLX backend against zlama's own scalar calculations. Only part of builds with `-Dmlx`.
+//!
+//! The CPU engine rounds activations to 8 bits for quantised weights, and MLX does not. So the
+//! expected scores come from a copy of the model with all weights written out as F32.
+
+const std = @import("std");
+const zlama = @import("zlama");
+const random_model = @import("random_model.zig");
+const Format = zlama.formats.Format;
+const gpa = std.testing.allocator;
+const vocabulary = random_model.vocabulary;
+
+fn writeOut(from: *const zlama.model.Model, to: *const zlama.model.Model) void {
+    for (from.file.tensors.values(), to.file.tensors.values()) |source, target| {
+        const out: []f32 = @alignCast(std.mem.bytesAsSlice(f32, @constCast(target.data)));
+        const cols: u32 = @intCast(source.dims[0]);
+        const rows: u32 = @intCast(out.len / cols);
+        const matrix: zlama.model.Matrix = .{ .format = source.format.?, .rows = rows, .cols = cols, .data = source.data };
+        for (0..rows) |row| zlama.kernels.decodeRow(matrix, row, out[row * cols ..][0..cols]);
+    }
+}
+
+/// The largest difference of any score, over several ways to divide the tokens into batches.
+fn largestDifference(comptime family: []const u8, format: Format, id: u32, precision: zlama.mlx.Precision) !f32 {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var diag: zlama.Diagnostic = .{};
+    errdefer std.debug.print("{s}\n", .{diag.message()});
+    var model = try random_model.load(arena.allocator(), family, format, id, 7, &diag);
+    defer model.deinit();
+    var exact = try random_model.load(arena.allocator(), family, .f32, 0, 7, &diag);
+    defer exact.deinit();
+    writeOut(&model, &exact);
+
+    // Beyond the original context of 32, where Mistral 3 sharpens attention.
+    var tokens: [90]zlama.tokenizer.Token = undefined;
+    var prng: std.Random.DefaultPrng = .init(3);
+    for (&tokens) |*t| t.* = prng.random().uintLessThan(u32, vocabulary);
+    var reference: zlama.session.Session = try .init(gpa, &exact, &zlama.kernels.Kernels.scalar, .{}, &diag);
+    defer reference.deinit(gpa);
+    const expected = try arena.allocator().alloc(f32, tokens.len * vocabulary);
+    for (tokens, 0..) |token, i| @memcpy(expected[i * vocabulary ..][0..vocabulary], try reference.process(&.{token}));
+
+    var engine: zlama.mlx.Engine = try .init(gpa, &model, precision, &diag);
+    defer engine.deinit();
+    var largest: f32 = 0;
+    for ([_]u32{ 1, 7, 64 }) |batch| {
+        var s: zlama.mlx.Session = try .init(gpa, &engine, .{ .batch = batch }, &diag);
+        defer s.deinit();
+        while (s.position < tokens.len) {
+            // Prompts of more than one batch, and single tokens.
+            const count = @min(tokens.len - s.position, if (s.position % 2 == 0) batch + 3 else 1);
+            const scores = try s.process(tokens[s.position..][0..count]);
+            for (expected[(s.position - 1) * vocabulary ..][0..vocabulary], scores) |e, v| {
+                // `@max` would drop NaN.
+                if (!std.math.isFinite(v)) return error.ScoreIsNotFinite;
+                largest = @max(largest, @abs(e - v));
+            }
+        }
+    }
+    return largest;
+}
+
+test "MLX gives the scores of the exact weights" {
+    const cases = [_]struct { Format, u32 }{ .{ .q4_k, 12 }, .{ .q5_k, 13 }, .{ .q8_0, 8 }, .{ .q6_k, 14 } };
+    inline for (.{ "qwen3", "mistral3" }) |family| for (cases) |case| {
+        const format, const id = case;
+        for ([_]zlama.mlx.Precision{ .f32, .f16 }) |precision| {
+            // The largest scores are about 2. The largest differences seen are 0.0014 in F32, from the
+            // F16 cache and different roundings, 0.007 in F16, and 0.029 for Q6_K, whose weights
+            // are rounded to 8 bits.
+            const limit: f32 = if (format == .q6_k) 0.05 else switch (precision) {
+                .f32 => 0.003,
+                .f16 => 0.015,
+            };
+            const difference = try largestDifference(family, format, id, precision);
+            errdefer std.debug.print("{s} {t} {t}: {d}\n", .{ family, format, precision, difference });
+            // Written so that NaN fails too.
+            try std.testing.expect(difference <= limit);
+        }
+    };
+}
+
+test "a session can start again, and stops when asked" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var diag: zlama.Diagnostic = .{};
+    var model = try random_model.load(arena.allocator(), "qwen3", .q4_k, 12, 7, &diag);
+    defer model.deinit();
+    var engine: zlama.mlx.Engine = try .init(gpa, &model, .f32, &diag);
+    defer engine.deinit();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var s: zlama.mlx.Session = try .init(gpa, &engine, .{ .context = 8, .cancel = &cancel }, &diag);
+    defer s.deinit();
+
+    const first = try arena.allocator().dupe(f32, try s.process(&.{ 1, 2, 3 }));
+    _ = try s.process(&.{ 4, 5, 6, 7, 8 });
+    s.position = 0;
+    try std.testing.expectEqualSlices(f32, first, try s.process(&.{ 1, 2, 3 }));
+
+    cancel.store(true, .monotonic);
+    try std.testing.expectError(error.Interrupted, s.process(&.{4}));
+    try std.testing.expectEqual(3, s.position);
+    try std.testing.expectError(error.ContextTooLarge, zlama.mlx.Session.init(gpa, &engine, .{ .context = 129 }, &diag));
+}
+
+test "the cache keeps its memory" {
+    const c = zlama.mlx.c;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var diag: zlama.Diagnostic = .{};
+    var model = try random_model.load(arena.allocator(), "qwen3", .q4_k, 12, 7, &diag);
+    defer model.deinit();
+    var engine: zlama.mlx.Engine = try .init(gpa, &model, .f16, &diag);
+    defer engine.deinit();
+    var s: zlama.mlx.Session = try .init(gpa, &engine, .{ .context = 100 }, &diag);
+    defer s.deinit();
+
+    // Only the address counts, so the element type does not matter. C has no F16 everywhere.
+    const places = try arena.allocator().alloc([*c]const u16, s.caches.len);
+    for (places, s.caches) |*place, cache| place.* = c.mlx_array_data_uint16(cache);
+    _ = try s.process(&.{ 1, 2, 3 });
+    var before: usize = 0;
+    try std.testing.expectEqual(0, c.mlx_get_active_memory(&before));
+    for (0..90) |i| _ = try s.process(&.{@intCast(i)});
+    var after: usize = 0;
+    try std.testing.expectEqual(0, c.mlx_get_active_memory(&after));
+
+    try std.testing.expectEqual(before, after);
+    // A copy for every token would be at another place.
+    for (places, s.caches) |place, cache| try std.testing.expectEqual(place, c.mlx_array_data_uint16(cache));
+}
+
+fn activeMemory() !u64 {
+    var bytes: usize = 0;
+    try std.testing.expectEqual(0, zlama.mlx.c.mlx_get_active_memory(&bytes));
+    return bytes;
+}
+
+test "the memory for weights and cache is known in advance" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var diag: zlama.Diagnostic = .{};
+    // Vectors, quantised matrices and periods; then matrices in F32.
+    inline for (.{ .{ "mistral3", .q5_k, 13 }, .{ "qwen3", .f32, 0 } }) |case| {
+        const family, const format, const id = case;
+        var model = try random_model.load(arena.allocator(), family, format, id, 7, &diag);
+        defer model.deinit();
+        for ([_]zlama.mlx.Precision{ .f16, .f32 }) |precision| {
+            const start = try activeMemory();
+            var engine: zlama.mlx.Engine = try .init(gpa, &model, precision, &diag);
+            defer engine.deinit();
+            const loaded = try activeMemory();
+            var s: zlama.mlx.Session = try .init(gpa, &engine, .{ .context = 100 }, &diag);
+            defer s.deinit();
+            const reserved = try activeMemory();
+            // MLX rounds each of about 40 arrays up, on Metal to pages of 16 KiB.
+            const rounding = 40 * 16 * 1024;
+            try expectWithin(zlama.mlx.Engine.weightBytes(&model, precision), loaded - start, rounding);
+            try expectWithin(zlama.mlx.Session.cacheBytes(&model, 100), reserved - loaded, rounding);
+        }
+    }
+}
+
+fn expectWithin(predicted: u64, actual: u64, rounding: u64) !void {
+    errdefer std.debug.print("predicted {d}, actual {d}\n", .{ predicted, actual });
+    try std.testing.expect(actual >= predicted and actual - predicted <= rounding);
+}
+
+test "what does not fit in the GPU's memory is refused" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var diag: zlama.Diagnostic = .{};
+    var model = try random_model.load(arena.allocator(), "qwen3", .q4_k, 12, 7, &diag);
+    defer model.deinit();
+    const start = try activeMemory();
+    const weights = zlama.mlx.Engine.weightBytes(&model, .f16);
+    try std.testing.expectError(error.OutOfMemory, zlama.mlx.checkMemory(start + weights - 1, weights, "the weights need", "", &diag));
+    try zlama.mlx.checkMemory(start + weights, weights, "the weights need", "", &diag);
+
+    var engine: zlama.mlx.Engine = try .init(gpa, &model, .f16, &diag);
+    defer engine.deinit();
+    engine.memory_limit = try activeMemory() + zlama.mlx.Session.cacheBytes(&model, 100) - 1;
+    const before = try activeMemory();
+    try std.testing.expectError(error.OutOfMemory, zlama.mlx.Session.init(gpa, &engine, .{ .context = 100 }, &diag));
+    try std.testing.expect(std.mem.endsWith(u8, diag.message(), "available to the GPU; try a smaller --context"));
+    try std.testing.expectEqual(before, try activeMemory());
+    var s: zlama.mlx.Session = try .init(gpa, &engine, .{ .context = 99 }, &diag);
+    s.deinit();
+}
