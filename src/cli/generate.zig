@@ -49,7 +49,7 @@ pub fn run(
     defer prompt.deinit(gpa);
     if (vocabulary.start_token) |token| try prompt.append(gpa, token);
     if (options.chat) {
-        try chat.encode(gpa, &vocabulary, .{ .system = options.system, .user = text }, &prompt, diag);
+        try chat.encode(gpa, model.settings.architecture, &vocabulary, .{ .system = options.system, .user = text }, &prompt, diag);
     } else {
         try vocabulary.encode(gpa, text, .recognise, &prompt);
     }

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const formats = @import("formats.zig");
+const PositionScaling = @import("../model.zig").PositionScaling;
 
 /// 256 activation values as 8-bit integers: value = d * q.
 pub const Q8K = struct {
@@ -112,24 +113,61 @@ pub fn rmsNorm(x: []const f32, weights: []const f32, epsilon: f32, out: []f32) v
 }
 
 /// The cosine and sine for each pair of values in a head, at one position.
-pub fn rotaryAngles(position: u32, base: f32, cos: []f32, sin: []f32) void {
-    const step = std.math.pow(f32, base, -1.0 / @as(f32, @floatFromInt(cos.len)));
+pub fn rotaryAngles(position: u32, base: f32, scaling: ?PositionScaling, cos: []f32, sin: []f32) void {
+    const size: f32 = @floatFromInt(2 * cos.len);
+    const step = std.math.pow(f32, base, -2 / size);
     // Repeated multiplication rounds the same way as the reference.
     var angle: f32 = @floatFromInt(position);
-    for (cos, sin) |*c, *s| {
+    if (scaling) |y| {
+        const low = @max(0, @floor(rampEdge(y, y.beta_fast, size, base)));
+        const high = @min(size - 1, @ceil(rampEdge(y, y.beta_slow, size, base)));
+        const magnitude = yarnMagnitude(y);
+        for (cos, sin, 0..) |*c, *s, i| {
+            const distance = (@as(f32, @floatFromInt(i)) - low) / @max(0.001, high - low);
+            const unscaled = 1 - std.math.clamp(distance, 0, 1);
+            const slowed = 1 / y.factor * angle;
+            const mixed = slowed * (1 - unscaled) + angle * unscaled;
+            c.* = @cos(mixed) * magnitude;
+            s.* = @sin(mixed) * magnitude;
+            angle *= step;
+        }
+    } else for (cos, sin) |*c, *s| {
         c.* = @cos(angle);
         s.* = @sin(angle);
         angle *= step;
     }
 }
 
-/// Rotates value i of the first half together with value i of the second half.
-pub fn rotate(x: []f32, cos: []const f32, sin: []const f32) void {
+/// The pair that turns `rotations` times over the original context.
+fn rampEdge(y: PositionScaling, rotations: f32, size: f32, base: f32) f32 {
+    const context: f32 = @floatFromInt(y.original_context);
+    return size * @log(context / (rotations * 2 * std.math.pi)) / (2 * @log(base));
+}
+
+/// YaRN lengthens the rotated values by 1 + 0.1 ln(factor), and models can cancel that with their
+/// log multiplier.
+fn yarnMagnitude(y: PositionScaling) f32 {
+    const usual = 1 + 0.1 * @log(y.factor);
+    return usual / (1 + 0.1 * y.log_multiplier * @log(y.factor));
+}
+
+/// Rotates value i of the first half together with value i of the second half, as Qwen3 does.
+pub fn rotateHalves(x: []f32, cos: []const f32, sin: []const f32) void {
     const half = x.len / 2;
     for (x[0..half], x[half..], cos, sin) |*a, *b, c, s| {
         const old_a = a.*;
         a.* = old_a * c - b.* * s;
         b.* = old_a * s + b.* * c;
+    }
+}
+
+/// Rotates value 2i together with value 2i + 1, as Mistral 3 does.
+pub fn rotateNeighbours(x: []f32, cos: []const f32, sin: []const f32) void {
+    for (cos, sin, 0..) |c, s, i| {
+        const a = x[2 * i];
+        const b = x[2 * i + 1];
+        x[2 * i] = a * c - b * s;
+        x[2 * i + 1] = a * s + b * c;
     }
 }
 
@@ -229,15 +267,36 @@ test "norm" {
 test "rotary encoding" {
     var cos: [2]f32 = undefined;
     var sin: [2]f32 = undefined;
-    rotaryAngles(3, 100, &cos, &sin);
+    rotaryAngles(3, 100, null, &cos, &sin);
     // The second pair turns 100^(-1/2) = 1/10 as fast as the first.
     try expectApprox(@cos(3.0), cos[0], 1e-6);
     try expectApprox(@sin(0.3), sin[1], 1e-6);
 
     // A quarter turn takes (a, b) to (-b, a). The pairs are (1, 3) and (2, 4).
     var x = [_]f32{ 1, 2, 3, 4 };
-    rotate(&x, &.{ 0, 1 }, &.{ 1, 0 });
+    rotateHalves(&x, &.{ 0, 1 }, &.{ 1, 0 });
     try expectEqual([_]f32{ -3, 2, 1, 4 }, x);
+    // Here the pairs are (1, 2) and (3, 4).
+    x = .{ 1, 2, 3, 4 };
+    rotateNeighbours(&x, &.{ 0, 1 }, &.{ 1, 0 });
+    try expectEqual([_]f32{ -2, 1, 3, 4 }, x);
+}
+
+test "scaled rotary encoding" {
+    // The settings of Ministral 3 with a head of 128 values.
+    const y: PositionScaling = .{ .factor = 16, .original_context = 16384, .beta_fast = 32, .beta_slow = 1, .log_multiplier = 1 };
+    var cos: [64]f32 = undefined;
+    var sin: [64]f32 = undefined;
+    rotaryAngles(5, 1e6, y, &cos, &sin);
+    // The multiplier cancels the change in length.
+    for (cos, sin) |c, s| try expectApprox(1, c * c + s * s, 1e-5);
+    // The ramp covers pairs 20 to 37. The first pair is unchanged and the last is 16 times slower.
+    try expectApprox(@sin(5.0), sin[0], 1e-6);
+    try expectApprox(5.0 / 16.0 * std.math.pow(f32, 1e6, -63.0 / 64.0), sin[63], 1e-10);
+
+    rotaryAngles(5, 1e6, .{ .factor = 16, .original_context = 16384, .beta_fast = 32, .beta_slow = 1, .log_multiplier = 0 }, &cos, &sin);
+    const length = 1 + 0.1 * @log(16.0);
+    try expectApprox(length * @cos(5.0), cos[0], 1e-6);
 }
 
 test "softmax and gate" {

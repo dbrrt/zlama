@@ -6,6 +6,7 @@
 const std = @import("std");
 const formats = @import("formats.zig");
 const Matrix = @import("../model.zig").Matrix;
+const PositionScaling = @import("../model.zig").PositionScaling;
 const scalar_versions = @import("scalar.zig");
 pub const Q8K = scalar_versions.Q8K;
 
@@ -18,8 +19,9 @@ pub const Kernels = struct {
     addScaledF16: *const fn (out: []f32, x: []const f16, scale: f32) void,
     toF16: *const fn (x: []const f32, out: []f16) void,
     rmsNorm: *const fn (x: []const f32, weights: []const f32, epsilon: f32, out: []f32) void,
-    rotaryAngles: *const fn (position: u32, base: f32, cos: []f32, sin: []f32) void,
-    rotate: *const fn (x: []f32, cos: []const f32, sin: []const f32) void,
+    rotaryAngles: *const fn (position: u32, base: f32, scaling: ?PositionScaling, cos: []f32, sin: []f32) void,
+    rotateHalves: *const fn (x: []f32, cos: []const f32, sin: []const f32) void,
+    rotateNeighbours: *const fn (x: []f32, cos: []const f32, sin: []const f32) void,
     softmax: *const fn (x: []f32) void,
     siluGate: *const fn (gate: []const f32, up: []const f32, out: []f32) void,
     add: *const fn (out: []f32, x: []const f32) void,
