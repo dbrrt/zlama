@@ -128,10 +128,19 @@ test "the cache keeps its memory" {
     for (places, s.caches) |*place, cache| place.* = c.mlx_array_data_uint16(cache);
     _ = try s.process(&.{ 1, 2, 3 });
     const before = try settledMemory(&engine);
-    for (0..90) |i| _ = try s.process(&.{@intCast(i)});
+    var moves: usize = 0;
+    for (0..90) |i| {
+        _ = try s.process(&.{@intCast(i)});
+        for (places, s.caches) |*place, cache| {
+            const now = c.mlx_array_data_uint16(cache);
+            if (now != place.*) moves += 1;
+            place.* = now;
+        }
+    }
     try std.testing.expectEqual(before, try settledMemory(&engine));
-    // A copy for every token would be at another place.
-    for (places, s.caches) |place, cache| try std.testing.expectEqual(place, c.mlx_array_data_uint16(cache));
+    // A copy for every token would be 360 moves. On Metal, about one update in 1200 copies the cache,
+    // when MLX has not yet freed the buffers of the previous token; see `Session.store`.
+    try std.testing.expect(moves <= 8);
 }
 
 /// Metal gives back the buffers of a graph only after its last command has ended, which can be later
@@ -212,7 +221,8 @@ const Choices = struct {
 };
 
 fn generateWithDraft(target: *zlama.mlx.Engine, draft: ?*zlama.mlx.Engine, proposals: u32, diag: *zlama.Diagnostic) !Choices {
-    const context = 100;
+    // Beyond the original context of 32, where Mistral 3 sharpens attention.
+    const context = 48;
     const prompt = [_]zlama.tokenizer.Token{ 5, 100, 42, 7, 260 };
     var history: [context + 1]zlama.tokenizer.Token = undefined;
     var s: zlama.mlx.Session = try .init(gpa, target, .{ .context = context, .score_rows = proposals + 1 }, diag);
@@ -240,40 +250,40 @@ test "a draft model only proposes: every token is one that the model would choos
     defer arena.deinit();
     var diag: zlama.Diagnostic = .{};
     errdefer std.debug.print("{s}\n", .{diag.message()});
-    // Q6_K takes the kernels of our own on Metal, and Q4_K those of MLX.
-    inline for (.{ .{ "mistral3", .q4_k, 12 }, .{ "qwen3", .q6_k, 14 } }) |case| {
-        const family, const format, const id = case;
+    // Q4_K takes the kernels of MLX. On Metal, Q6_K takes those of our own.
+    const Precision = zlama.mlx.Precision;
+    inline for (.{ .{ "mistral3", .q4_k, 12, Precision.f32 }, .{ "qwen3", .q6_k, 14, Precision.f16 } }) |case| {
+        const family, const format, const id, const precision = case;
         var model = try random_model.load(arena.allocator(), family, format, id, 3, &diag);
         defer model.deinit();
         var other = try random_model.load(arena.allocator(), family, format, id, 4, &diag);
         defer other.deinit();
-        for ([_]zlama.mlx.Precision{ .f32, .f16 }) |precision| {
-            var engine: zlama.mlx.Engine = try .init(gpa, &model, precision, &diag);
-            defer engine.deinit();
-            var other_engine: zlama.mlx.Engine = try .init(gpa, &other, precision, &diag);
-            defer other_engine.deinit();
+        var engine: zlama.mlx.Engine = try .init(gpa, &model, precision, &diag);
+        defer engine.deinit();
+        var other_engine: zlama.mlx.Engine = try .init(gpa, &other, precision, &diag);
+        defer other_engine.deinit();
 
-            // Without a draft model, every token is the best one.
-            try std.testing.expectEqual(0, (try generateWithDraft(&engine, null, 0, &diag)).largest_gap);
-            // The scores of a batch differ from those of single tokens by rounding, so a token can
-            // be chosen that is not the best one by that much. The largest scores are about 2, and
-            // the largest gaps seen are GAP_F32 in F32 and GAP_F16 in F16.
-            const limit: f32 = switch (precision) {
-                .f32 => 1.0,
-                .f16 => 1.0,
-            };
-            for ([_]u32{ 1, 5 }) |proposals| {
-                // The same model proposes good tokens. A model with other weights proposes mostly bad ones.
-                const same = try generateWithDraft(&engine, &engine, proposals, &diag);
-                const bad = try generateWithDraft(&engine, &other_engine, proposals, &diag);
-                errdefer std.debug.print("{s} {t} {t}, {d} proposals: gaps {d} and {d}, accepted {d} of {d} and {d} of {d}\n", .{
-                    family, format, precision, proposals, same.largest_gap, bad.largest_gap, same.accepted, same.proposed, bad.accepted, bad.proposed,
-                });
-                if (std.c.getenv("ZLAMA_PRINT_GAPS") != null) std.debug.print("GAPS {s} {t} {t} {d}: {d} {d}, {d}/{d} {d}/{d}\n", .{ family, format, precision, proposals, same.largest_gap, bad.largest_gap, same.accepted, same.proposed, bad.accepted, bad.proposed });
-                try std.testing.expect(same.largest_gap <= limit and bad.largest_gap <= limit);
-                try std.testing.expect(same.accepted * 10 >= same.proposed * 9 and same.accepted > 0);
-                try std.testing.expect(bad.accepted * 2 < bad.proposed);
-            }
+        // Without a draft model, every token is the best one.
+        try std.testing.expectEqual(0, (try generateWithDraft(&engine, null, 0, &diag)).largest_gap);
+        // The scores of a batch differ from those of single tokens by rounding, so a token can be
+        // chosen that is not the best one by twice that difference. The limits are those of "MLX
+        // gives the scores of the exact weights". In this test, no such token has been seen.
+        const limit: f32 = switch (precision) {
+            .f32 => 0.003,
+            .f16 => 0.015,
+        };
+        // The same model proposes good tokens. A model with other weights proposes mostly bad ones.
+        const runs = [_]struct { *zlama.mlx.Engine, u32 }{ .{ &engine, 4 }, .{ &other_engine, 2 } };
+        for (runs) |run| {
+            const draft, const proposals = run;
+            const choices = try generateWithDraft(&engine, draft, proposals, &diag);
+            errdefer std.debug.print("{s} {t} {t}, {d} proposals: gap {d}, accepted {d} of {d}\n", .{
+                family, format, precision, proposals, choices.largest_gap, choices.accepted, choices.proposed,
+            });
+            try std.testing.expect(choices.largest_gap <= limit);
+            if (draft == &engine) {
+                try std.testing.expect(choices.accepted > 0 and choices.accepted * 10 >= choices.proposed * 9);
+            } else try std.testing.expect(choices.accepted * 2 < choices.proposed);
         }
     }
 }

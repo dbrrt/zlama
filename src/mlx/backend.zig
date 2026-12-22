@@ -606,9 +606,6 @@ pub const Session = struct {
         const settings = &e.model.settings;
         const width: usize = settings.width;
         const n: c_int = @intCast(tokens.len);
-        // MLX frees the buffers of a calculation shortly after its results are ready. A cache that the
-        // previous calculation still refers to would be copied instead of updated in place.
-        if (c.mlx_synchronize(e.stream) != 0) return false;
         var g: Graph = .{ .stream = e.stream };
         defer g.release();
 
@@ -712,8 +709,11 @@ pub const Session = struct {
         return g.op(c.mlx_multiply, .{ rotated, magnitude });
     }
 
-    /// Adds `n` positions to a cache and returns all positions so far. The cache keeps its memory,
-    /// because nothing else refers to the old version when the graph is calculated.
+    /// Adds `n` positions to a cache and returns all positions so far. The cache keeps its memory if
+    /// nothing else refers to the old version when the graph is calculated. On Metal, MLX frees the
+    /// buffers of a calculation shortly after its results are ready, so now and then the previous
+    /// token still refers to it, and MLX copies the cache once. Waiting for the GPU first would
+    /// prevent that, but costs more time than the copies; see specs/006-mlx-backend/plan.md.
     fn store(s: *Session, g: *Graph, cache: *Array, update: Array, n: c_int) Array {
         const settings = &s.engine.model.settings;
         const kv_heads: c_int = @intCast(settings.kv_heads);
