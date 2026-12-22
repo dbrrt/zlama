@@ -46,7 +46,7 @@ pub fn build(b: *std.Build) void {
     const unit = b.addTest(.{ .name = "unit", .root_module = zlama, .use_llvm = true });
     test_step.dependOn(&b.addRunArtifact(unit).step);
 
-    for ([_][]const u8{ "gguf_damaged", "model_loading" }) |name| {
+    for ([_][]const u8{ "gguf_damaged", "model_loading", "no_alloc", "vocabulary", "kernels_diff", "engine", "speculative" }) |name| {
         const module = b.createModule(.{
             .root_source_file = b.path(b.fmt("tests/{s}.zig", .{name})),
             .target = target,

@@ -3,53 +3,15 @@
 const std = @import("std");
 const zlama = @import("zlama");
 const builder = @import("gguf_builder.zig");
+const tiny = @import("tiny_model.zig");
 const test_options = @import("test_options");
 const Model = zlama.model.Model;
 const gpa = std.testing.allocator;
 
-const metadata = [_]builder.Metadata{
-    .{ .key = "general.architecture", .value = .{ .string = "qwen3" } },
-    .{ .key = "qwen3.block_count", .value = .{ .u32 = 2 } },
-    .{ .key = "qwen3.context_length", .value = .{ .u32 = 64 } },
-    .{ .key = "qwen3.embedding_length", .value = .{ .u32 = 8 } },
-    .{ .key = "qwen3.feed_forward_length", .value = .{ .u32 = 24 } },
-    .{ .key = "qwen3.attention.head_count", .value = .{ .u32 = 4 } },
-    .{ .key = "qwen3.attention.head_count_kv", .value = .{ .u32 = 2 } },
-    .{ .key = "qwen3.attention.key_length", .value = .{ .u32 = 6 } },
-    .{ .key = "qwen3.attention.value_length", .value = .{ .u32 = 6 } },
-    .{ .key = "qwen3.rope.freq_base", .value = .{ .f32 = 10000 } },
-    .{ .key = "qwen3.attention.layer_norm_rms_epsilon", .value = .{ .f32 = 1e-6 } },
-    .{ .key = "tokenizer.ggml.tokens", .value = .{ .strings = &.{ "a", "b", "c", "d", "e" } } },
-};
-
-fn vector(comptime name: []const u8, comptime len: u64) builder.Tensor {
-    return .{ .name = name, .dims = &.{len}, .size = len * 4 };
-}
-
-fn matrix(comptime name: []const u8, comptime cols: u64, comptime rows: u64) builder.Tensor {
-    return .{ .name = name, .dims = &.{ cols, rows }, .size = cols * rows * 4 };
-}
-
-fn layer(comptime n: []const u8) [11]builder.Tensor {
-    return .{
-        vector("blk." ++ n ++ ".attn_norm.weight", 8),
-        matrix("blk." ++ n ++ ".attn_q.weight", 8, 24),
-        matrix("blk." ++ n ++ ".attn_k.weight", 8, 12),
-        matrix("blk." ++ n ++ ".attn_v.weight", 8, 12),
-        vector("blk." ++ n ++ ".attn_q_norm.weight", 6),
-        vector("blk." ++ n ++ ".attn_k_norm.weight", 6),
-        matrix("blk." ++ n ++ ".attn_output.weight", 24, 8),
-        vector("blk." ++ n ++ ".ffn_norm.weight", 8),
-        matrix("blk." ++ n ++ ".ffn_gate.weight", 8, 24),
-        matrix("blk." ++ n ++ ".ffn_up.weight", 8, 24),
-        matrix("blk." ++ n ++ ".ffn_down.weight", 24, 8),
-    };
-}
-
-const tensors = [_]builder.Tensor{
-    matrix("token_embd.weight", 8, 5),
-    vector("output_norm.weight", 8),
-} ++ layer("0") ++ layer("1");
+const metadata = tiny.metadata;
+const tensors = tiny.tensors;
+const matrix = tiny.matrix;
+const vector = tiny.vector;
 
 /// Replaces the metadata entry that has the same key, or adds it.
 fn setMetadata(comptime key: []const u8, comptime value: builder.MetadataValue) builder.File {
@@ -111,13 +73,13 @@ fn expectError(expected: anyerror, message: []const u8, file: builder.File) !voi
 
 test "unsupported models are named" {
     const unsupported = error.UnsupportedModel;
-    try expectError(unsupported, "architecture 'llama' is not supported; only 'qwen3' is", comptime setMetadata("general.architecture", .{ .string = "llama" }));
+    try expectError(unsupported, "architecture 'llama' is not supported; only 'qwen3' and 'mistral3' are", comptime setMetadata("general.architecture", .{ .string = "llama" }));
     try expectError(unsupported, "position scaling ('qwen3.rope.scaling.type') is not supported", comptime setMetadata("qwen3.rope.scaling.type", .{ .string = "yarn" }));
     try expectError(unsupported, "embedding and ranking models are not supported", comptime setMetadata("qwen3.pooling_type", .{ .u32 = 3 }));
     try expectError(unsupported, "key and value heads of different sizes are not supported", comptime setMetadata("qwen3.attention.value_length", .{ .u32 = 8 }));
     try expectError(unsupported, "tensor 'blk.1.attn_q.weight' uses format number 2, which is not supported", comptime setTensor(.{ .name = "blk.1.attn_q.weight", .dims = &.{ 8, 24 }, .format = 2, .size = 768 }));
     try expectError(unsupported, "tensor 'blk.1.attn_q.weight' uses format F16, which is not supported yet", comptime setTensor(.{ .name = "blk.1.attn_q.weight", .dims = &.{ 8, 24 }, .format = 1, .size = 768 }));
-    try expectError(unsupported, "tensor 'blk.0.attn_q.bias' is not part of a supported Qwen3 model", comptime setTensor(vector("blk.0.attn_q.bias", 24)));
+    try expectError(unsupported, "tensor 'blk.0.attn_q.bias' is not part of a supported model", comptime setTensor(vector("blk.0.attn_q.bias", 24)));
     try expectError(unsupported, "tensor 'output_norm.weight' must use format F32", comptime setTensor(.{ .name = "output_norm.weight", .dims = &.{8}, .format = 1, .size = 32 }));
 }
 
@@ -134,6 +96,71 @@ test "inconsistent models are explained" {
     try expectError(malformed, "tensor 'output_norm.weight' has shape { 9, 1, 1, 1 }, expected { 8, 1, 1, 1 }", comptime setTensor(vector("output_norm.weight", 9)));
 }
 
+/// The tiny model as a member of the Mistral 3 family, without query and key norms, with `extra`
+/// metadata that replaces entries of the same key.
+fn mistral(comptime extra: []const builder.Metadata) builder.File {
+    @setEvalBranchQuota(20_000);
+    comptime var list: []const builder.Metadata = extra;
+    const scaling = [_]builder.Metadata{
+        .{ .key = "mistral3.rope.scaling.type", .value = .{ .string = "yarn" } },
+        .{ .key = "mistral3.rope.scaling.factor", .value = .{ .f32 = 16 } },
+        .{ .key = "mistral3.rope.scaling.original_context_length", .value = .{ .u32 = 16 } },
+        .{ .key = "mistral3.rope.scaling.yarn_log_multiplier", .value = .{ .f32 = 1 } },
+        .{ .key = "mistral3.attention.temperature_scale", .value = .{ .f32 = 0.1 } },
+    };
+    inline for (metadata ++ scaling) |m| {
+        const renamed = comptime if (std.mem.startsWith(u8, m.key, "qwen3.")) "mistral3." ++ m.key["qwen3.".len..] else m.key;
+        const value: builder.MetadataValue = comptime if (std.mem.eql(u8, m.key, "general.architecture")) .{ .string = "mistral3" } else m.value;
+        comptime var replaced = false;
+        inline for (extra) |e| {
+            if (comptime std.mem.eql(u8, e.key, renamed)) replaced = true;
+        }
+        if (!replaced) list = list ++ .{builder.Metadata{ .key = renamed, .value = value }};
+    }
+    comptime var kept: []const builder.Tensor = &.{};
+    inline for (tensors) |t| {
+        if (!comptime (std.mem.endsWith(u8, t.name, "attn_q_norm.weight") or std.mem.endsWith(u8, t.name, "attn_k_norm.weight")))
+            kept = kept ++ .{t};
+    }
+    return .{ .metadata = list, .tensors = kept };
+}
+
+test "a small Mistral 3 model" {
+    const file = comptime mistral(&.{});
+    const bytes = try file.write(gpa);
+    defer gpa.free(bytes);
+    var diag: zlama.Diagnostic = .{};
+    errdefer std.debug.print("{s}\n", .{diag.message()});
+    var m: Model = try .load(gpa, bytes, &diag);
+    defer m.deinit();
+    try std.testing.expectEqual(.mistral3, m.settings.architecture);
+    try std.testing.expectEqual(null, m.layers[0].attn_q_norm);
+    try std.testing.expectEqual(0.1, m.settings.temperature_scale);
+    try std.testing.expectEqualDeep(zlama.model.PositionScaling{
+        .factor = 16,
+        .original_context = 16,
+        .beta_fast = 32,
+        .beta_slow = 1,
+        .log_multiplier = 1,
+    }, m.settings.position_scaling.?);
+}
+
+test "unsupported and inconsistent Mistral 3 models are explained" {
+    const unsupported = error.UnsupportedModel;
+    const malformed = error.MalformedModel;
+    const scaling = "mistral3.rope.scaling.";
+    try expectError(unsupported, "position scaling of type 'linear' is not supported; only 'yarn' is", comptime mistral(&.{.{ .key = scaling ++ "type", .value = .{ .string = "linear" } }}));
+    try expectError(unsupported, "position scaling ('mistral3.rope.scaling.yarn_ext_factor') is not supported", comptime mistral(&.{.{ .key = scaling ++ "yarn_ext_factor", .value = .{ .f32 = 1 } }}));
+    try expectError(unsupported, "a position scaling factor below 1 is not supported", comptime mistral(&.{.{ .key = scaling ++ "factor", .value = .{ .f32 = 0.5 } }}));
+    try expectError(malformed, "metadata 'mistral3.rope.scaling.factor' must be above zero", comptime mistral(&.{.{ .key = scaling ++ "factor", .value = .{ .f32 = std.math.inf(f32) } }}));
+    try expectError(malformed, "metadata 'mistral3.rope.scaling.original_context_length' is 0, outside 1 to 16777216", comptime mistral(&.{.{ .key = scaling ++ "original_context_length", .value = .{ .u32 = 0 } }}));
+    try expectError(malformed, "metadata 'mistral3.attention.temperature_scale' has the wrong type", comptime mistral(&.{.{ .key = "mistral3.attention.temperature_scale", .value = .{ .string = "0.1" } }}));
+    // Experts are named, not ignored.
+    const base = comptime mistral(&.{});
+    const experts: builder.File = .{ .metadata = base.metadata, .tensors = base.tensors ++ .{matrix("blk.0.ffn_gate_exps.weight", 8, 24)} };
+    try expectError(unsupported, "tensor 'blk.0.ffn_gate_exps.weight' is not part of a supported model", experts);
+}
+
 test "the target model" {
     const path = test_options.model_path orelse return error.SkipZigTest;
     var diag: zlama.Diagnostic = .{};
@@ -145,6 +172,7 @@ test "the target model" {
 
     // The values listed in data-model.md.
     try std.testing.expectEqualDeep(zlama.model.Settings{
+        .architecture = .qwen3,
         .layers = 36,
         .width = 2560,
         .ff_width = 9728,

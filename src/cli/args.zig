@@ -53,6 +53,10 @@ pub const Generate = struct {
     system: ?[]const u8 = null,
     max_tokens: ?u32 = null,
     context: ?u32 = null,
+    draft_model: ?[]const u8 = null,
+    draft_tokens: ?u32 = null,
+    /// In percent.
+    draft_min_probability: ?u32 = null,
 
     const options = common_options ++ [_]Option{
         .{ .short = "-p", .long = "--prompt", .field = "prompt" },
@@ -61,6 +65,9 @@ pub const Generate = struct {
         .{ .long = "--system", .field = "system" },
         .{ .short = "-n", .long = "--max-tokens", .field = "max_tokens" },
         .{ .short = "-c", .long = "--context", .field = "context" },
+        .{ .long = "--draft-model", .field = "draft_model" },
+        .{ .long = "--draft-tokens", .field = "draft_tokens", .max = 32 },
+        .{ .long = "--draft-min-probability", .field = "draft_min_probability", .min = 0, .max = 100 },
     };
 
     fn check(g: Generate, diag: *Diagnostic) error{Usage}!void {
@@ -70,6 +77,8 @@ pub const Generate = struct {
             return diag.fail(error.Usage, "--prompt and --file cannot be used together", .{});
         if (g.system != null and !g.chat)
             return diag.fail(error.Usage, "--system requires --chat", .{});
+        if (g.draft_model == null and (g.draft_tokens != null or g.draft_min_probability != null))
+            return diag.fail(error.Usage, "--draft-tokens and --draft-min-probability require --draft-model", .{});
     }
 };
 
@@ -248,6 +257,10 @@ test "wrong use is explained" {
     try expectUsageError(
         "--system requires --chat",
         &.{ "generate", "-m", "x", "-p", "a", "--system", "b" },
+    );
+    try expectUsageError(
+        "--draft-tokens and --draft-min-probability require --draft-model",
+        &.{ "generate", "-m", "x", "-p", "a", "--draft-tokens", "4" },
     );
     try expectUsageError(
         "--prompt-tokens and --gen-tokens are both 0",

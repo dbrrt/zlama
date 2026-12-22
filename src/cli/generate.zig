@@ -4,9 +4,11 @@ const std = @import("std");
 const args = @import("args.zig");
 const chat = @import("../chat.zig");
 const Diagnostic = @import("../Diagnostic.zig");
-const Kernels = @import("../kernels/kernels.zig").Kernels;
+const gguf = @import("../gguf.zig");
 const Model = @import("../model.zig").Model;
+const runtime = @import("../runtime.zig");
 const session = @import("../session.zig");
+const speculative = @import("../speculative.zig");
 const tokenizer = @import("../tokenizer.zig");
 const Token = tokenizer.Token;
 
@@ -27,13 +29,15 @@ fn catchInterrupt() void {
     }, null);
 }
 
+const default_draft_tokens = 4;
+
 const StopReason = enum { end, limit, context, interrupted };
 
 pub fn run(
     io: std.Io,
     gpa: std.mem.Allocator,
     options: args.Generate,
-    model: *const Model,
+    model: *Model,
     diag: *Diagnostic,
 ) !args.ExitCode {
     var vocabulary: tokenizer.Tokenizer = try .init(gpa, &model.file, diag);
@@ -49,26 +53,75 @@ pub fn run(
     defer prompt.deinit(gpa);
     if (vocabulary.start_token) |token| try prompt.append(gpa, token);
     if (options.chat) {
-        try chat.encode(gpa, &vocabulary, .{ .system = options.system, .user = text }, &prompt, diag);
+        try chat.encode(gpa, model.settings.architecture, &vocabulary, .{ .system = options.system, .user = text }, &prompt, diag);
     } else {
         try vocabulary.encode(gpa, text, .recognise, &prompt);
     }
 
-    const required = session.Session.requiredBytes(model, options.context);
-    if (availableMemory(io)) |available| {
+    var engine = runtime.Runtime.init(io, gpa, model, .{
+        .threads = options.threads,
+        .threads_batch = options.threads_batch,
+        .scalar = options.scalar,
+    }, diag) catch |err| return switch (err) {
+        error.TooManyThreads => .usage,
+        error.OutOfMemory => .out_of_memory,
+    };
+    defer engine.deinit();
+
+    var draft_file: ?gguf.MappedFile = null;
+    defer if (draft_file) |file| file.close();
+    var draft_model: ?Model = null;
+    defer if (draft_model) |*m| m.deinit();
+    const draft_tokens = if (options.draft_model == null) 0 else options.draft_tokens orelse default_draft_tokens;
+    if (options.draft_model) |path| {
+        draft_file = gguf.MappedFile.open(io, path, diag) catch |err| return switch (err) {
+            error.CannotReadModel => .failure,
+            error.MalformedModel => .bad_model,
+        };
+        draft_model = try Model.load(gpa, draft_file.?.bytes, diag);
+        draft_model.?.is_mapped = true;
+        speculative.checkVocabularies(model, &draft_model.?, diag) catch return .bad_model;
+        engine.add(io, &draft_model.?, diag) catch return .out_of_memory;
+    }
+
+    var session_options: session.Options = .on(&engine);
+    session_options.context = options.context;
+    session_options.cancel = &interrupted;
+    var draft_options = session_options;
+    session_options.score_rows = draft_tokens + 1;
+    var required = session.Session.requiredBytes(model, session_options);
+    if (draft_model) |*m| {
+        // Both contexts hold the same tokens.
+        const context = options.context orelse @min(session.default_context, model.settings.context_limit);
+        draft_options.context = context;
+        required += session.Session.requiredBytes(m, draft_options);
+    }
+    if (runtime.availableMemory(io)) |available| {
         if (required > available and (options.context orelse 0) <= model.settings.context_limit)
             return diag.fail(args.ExitCode.out_of_memory, "this needs {d:.2} GiB of memory but only {d:.2} GiB is available; try a smaller --context", .{ session.gib(required), session.gib(available) });
     }
-    var s = session.Session.init(gpa, model, &Kernels.scalar, .{
-        .context = options.context,
-        .cancel = &interrupted,
-    }, diag) catch |err| return switch (err) {
+    var s = session.Session.init(gpa, model, engine.kernels, session_options, diag) catch |err| return switch (err) {
         error.ContextTooLarge => .usage,
         error.OutOfMemory => .out_of_memory,
     };
     defer s.deinit(gpa);
+    var draft: ?session.Session = null;
+    defer if (draft) |*d| d.deinit(gpa);
+    if (draft_model) |*m| draft = session.Session.init(gpa, m, engine.kernels, draft_options, diag) catch |err| return switch (err) {
+        error.ContextTooLarge => .usage,
+        error.OutOfMemory => .out_of_memory,
+    };
     if (prompt.items.len > s.context)
         return diag.fail(args.ExitCode.out_of_memory, "the prompt has {d} tokens, which do not fit in the context of {d}", .{ prompt.items.len, s.context });
+
+    const history = gpa.alloc(Token, s.context + 1) catch
+        return diag.fail(args.ExitCode.out_of_memory, "there is not enough memory", .{});
+    defer gpa.free(history);
+    var generator: speculative.Generator = .init(&s, if (draft) |*d| .{
+        .session = d,
+        .proposals = @min(draft_tokens, s.score_rows - 1),
+        .min_probability = @as(f32, @floatFromInt(options.draft_min_probability orelse 0)) / 100,
+    } else null, history);
 
     // Nothing below this line allocates memory.
     var buffer: [4096]u8 = undefined;
@@ -79,7 +132,7 @@ pub fn run(
     const start = std.Io.Clock.awake.now(io);
     var prompt_time: std.Io.Duration = .zero;
     var count: u32 = 0;
-    const reason = generate(io, &s, &vocabulary, prompt.items, options.max_tokens, out, start, &prompt_time, &count) catch |err| switch (err) {
+    const reason = generate(io, &generator, &vocabulary, prompt.items, options.max_tokens, out, start, &prompt_time, &count) catch |err| switch (err) {
         error.Interrupted => StopReason.interrupted,
         else => return err,
     };
@@ -92,13 +145,14 @@ pub fn run(
     std.debug.print("\ngenerated: {d} tokens", .{count});
     if (prompt_time.nanoseconds > 0)
         printSpeed(count -| 1, .{ .nanoseconds = total.nanoseconds - prompt_time.nanoseconds });
+    if (draft != null) std.debug.print("\ndraft: {d} of {d} proposed tokens accepted", .{ generator.accepted, generator.proposed });
     std.debug.print("\n", .{});
     return if (reason == .interrupted) .interrupted else .success;
 }
 
 fn generate(
     io: std.Io,
-    s: *session.Session,
+    generator: *speculative.Generator,
     vocabulary: *const tokenizer.Tokenizer,
     prompt: []const Token,
     max_tokens: ?u32,
@@ -111,17 +165,19 @@ fn generate(
     // Also runs after an interrupt, so that text held back is not lost.
     defer stream.finish(out) catch {};
 
-    var scores = try s.process(prompt);
+    const first = try generator.start(prompt);
     prompt_time.* = start.untilNow(io, .awake);
+    var tokens: []const Token = &.{first};
     while (true) {
-        const token = session.greedy(scores);
-        if (vocabulary.isEnd(token)) return .end;
-        try stream.write(vocabulary.printable(token), out);
+        for (tokens) |token| {
+            if (vocabulary.isEnd(token)) return .end;
+            try stream.write(vocabulary.printable(token), out);
+            count.* += 1;
+            if (count.* == max_tokens) return .limit;
+        }
         try out.flush();
-        count.* += 1;
-        if (count.* == max_tokens) return .limit;
-        if (s.position == s.context) return .context;
-        scores = try s.process(&.{token});
+        if (generator.isFull()) return .context;
+        tokens = try generator.next();
     }
 }
 
@@ -137,15 +193,4 @@ fn readPrompt(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
     var buffer: [4096]u8 = undefined;
     var reader = std.Io.File.stdin().reader(io, &buffer);
     return reader.interface.allocRemaining(gpa, .limited(max_prompt_bytes));
-}
-
-/// The memory that Linux can provide without swapping, or null if it does not say.
-fn availableMemory(io: std.Io) ?u64 {
-    var buffer: [4096]u8 = undefined;
-    const info = std.Io.Dir.cwd().readFile(io, "/proc/meminfo", &buffer) catch return null;
-    const label = "MemAvailable:";
-    const at = std.mem.indexOf(u8, info, label) orelse return null;
-    var words = std.mem.tokenizeAny(u8, info[at + label.len ..], " \n");
-    const kib = std.fmt.parseInt(u64, words.next() orelse return null, 10) catch return null;
-    return kib * 1024;
 }

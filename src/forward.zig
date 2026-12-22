@@ -1,87 +1,247 @@
-//! The Qwen3 layers. Works entirely in memory that the session has reserved.
+//! The layers of Qwen3 and Mistral 3. Works entirely in memory that the session has reserved.
 
 const std = @import("std");
+const Format = @import("kernels/formats.zig").Format;
+const kernels = @import("kernels/kernels.zig");
 const Session = @import("session.zig").Session;
 const Token = @import("tokenizer.zig").Token;
 const Layer = @import("model.zig").Layer;
+const Matrix = @import("model.zig").Matrix;
+const Settings = @import("model.zig").Settings;
 
 /// Processes `tokens`, which must fit in one batch and in the context. Fills the cache for their
-/// positions, and computes the output scores after the last one if `want_scores` is set.
-pub fn run(s: *Session, tokens: []const Token, want_scores: bool) error{Interrupted}!void {
+/// positions, and computes the output scores after each of the last `score_rows` tokens.
+pub fn run(s: *Session, tokens: []const Token, score_rows: usize) error{Interrupted}!void {
+    const n = tokens.len;
+    std.debug.assert(n <= s.batch and s.position + n <= s.context and score_rows <= n);
+
+    s.forRanges(n, n, 8, Start{ .s = s, .tokens = tokens }, Start.range);
+    for (s.model.layers, 0..) |*layer, index| {
+        try s.checkCancelled();
+        attention(s, layer, index, n);
+        feedForward(s, layer, n);
+    }
+    // An interrupt leaves parts of the last layer undone.
+    try s.checkCancelled();
+    if (score_rows == 0) return;
     const width = s.model.settings.width;
-    const k = s.kernels;
-    std.debug.assert(tokens.len <= s.batch and s.position + tokens.len <= s.context);
-
-    for (tokens, 0..) |token, i| {
-        k.decodeRow(s.model.token_embd, token, s.hidden[i * width ..][0..width]);
-    }
-    for (s.model.layers, 0..) |*layer, l| {
-        for (0..tokens.len) |i| {
-            if (s.cancel) |cancel| if (cancel.load(.monotonic)) return error.Interrupted;
-            const hidden = s.hidden[i * width ..][0..width];
-            attention(s, layer, l, s.position + @as(u32, @intCast(i)), hidden);
-            feedForward(s, layer, hidden);
-        }
-    }
-    if (want_scores) {
-        const last = s.hidden[(tokens.len - 1) * width ..][0..width];
-        k.rmsNorm(last, s.model.output_norm, s.model.settings.norm_epsilon, s.normed);
-        k.multiply(s.model.output, s.normed, s.quantized, s.scores);
-    }
+    normalise(s, s.model.output_norm, s.hidden[(n - score_rows) * width ..], score_rows);
+    multiply(s, score_rows, s.normed, &.{.{ .matrix = s.model.output, .out = s.scores }});
+    try s.checkCancelled();
 }
 
-/// hidden += attention(norm(hidden)), for one token.
-fn attention(s: *Session, layer: *const Layer, layer_index: usize, position: u32, hidden: []f32) void {
-    const k = s.kernels;
-    const c = &s.model.settings;
-    const size = c.head_size;
+/// The embedding of each token, and the angles for each position.
+const Start = struct {
+    s: *Session,
+    tokens: []const Token,
 
-    k.rmsNorm(hidden, layer.attn_norm, c.norm_epsilon, s.normed);
-    k.multiply(layer.attn_q, s.normed, s.quantized, s.query);
-    k.multiply(layer.attn_k, s.normed, s.quantized, s.key);
-    k.multiply(layer.attn_v, s.normed, s.quantized, s.value);
-
-    k.rotaryAngles(position, c.rope_base, s.cos, s.sin);
-    for (0..c.kv_heads) |h| {
-        const key = s.key[h * size ..][0..size];
-        k.rmsNorm(key, layer.attn_k_norm, c.norm_epsilon, key);
-        k.rotate(key, s.cos, s.sin);
-        k.toF16(key, s.cacheRow(s.cached_keys, layer_index, h, position));
-        k.toF16(s.value[h * size ..][0..size], s.cacheRow(s.cached_values, layer_index, h, position));
-    }
-
-    const queries_per_key = c.heads / c.kv_heads;
-    const scale = 1 / @sqrt(@as(f32, @floatFromInt(size)));
-    const weights = s.attention_weights[0 .. position + 1];
-    for (0..c.heads) |h| {
-        const query = s.query[h * size ..][0..size];
-        k.rmsNorm(query, layer.attn_q_norm, c.norm_epsilon, query);
-        k.rotate(query, s.cos, s.sin);
-        // The reference also rounds the query to F16 before comparing it with the F16 keys.
-        k.toF16(query, s.query_f16);
-
-        const kv_head = h / queries_per_key;
-        for (weights, 0..) |*w, p| {
-            w.* = scale * k.dotF16(s.cacheRow(s.cached_keys, layer_index, kv_head, p), s.query_f16);
-        }
-        k.softmax(weights);
-        const mixed = s.attended[h * size ..][0..size];
-        @memset(mixed, 0);
-        for (weights, 0..) |w, p| {
-            k.addScaledF16(mixed, s.cacheRow(s.cached_values, layer_index, kv_head, p), w);
+    fn range(c: Start, begin: usize, end: usize, _: usize) void {
+        const s = c.s;
+        const settings = &s.model.settings;
+        const half = settings.head_size / 2;
+        for (c.tokens[begin..end], begin..) |token, i| {
+            kernels.decodeRow(s.model.token_embd, token, row(s.hidden, i, settings.width));
+            const position = s.position + @as(u32, @intCast(i));
+            s.kernels.rotaryAngles(position, settings.rope_base, settings.position_scaling, row(s.cos, i, half), row(s.sin, i, half));
         }
     }
-    k.multiply(layer.attn_output, s.attended, s.quantized, s.result);
-    k.add(hidden, s.result);
+};
+
+fn row(buffer: []f32, index: usize, size: usize) []f32 {
+    return buffer[index * size ..][0..size];
 }
 
-/// hidden += down(silu(gate(x)) * up(x)) with x = norm(hidden), for one token.
-fn feedForward(s: *Session, layer: *const Layer, hidden: []f32) void {
-    const k = s.kernels;
-    k.rmsNorm(hidden, layer.ffn_norm, s.model.settings.norm_epsilon, s.normed);
-    k.multiply(layer.ffn_gate, s.normed, s.quantized, s.gate);
-    k.multiply(layer.ffn_up, s.normed, s.quantized, s.up);
-    k.siluGate(s.gate, s.up, s.up);
-    k.multiply(layer.ffn_down, s.up, s.quantized, s.result);
-    k.add(hidden, s.result);
+/// normed = norm(x), for each of `n` tokens.
+fn normalise(s: *Session, weights: []const f32, x: []f32, n: usize) void {
+    const Work = struct {
+        s: *Session,
+        weights: []const f32,
+        x: []f32,
+        fn range(c: @This(), begin: usize, end: usize, _: usize) void {
+            const width = c.weights.len;
+            for (begin..end) |i| {
+                c.s.kernels.rmsNorm(row(c.x, i, width), c.weights, c.s.model.settings.norm_epsilon, row(c.s.normed, i, width));
+            }
+        }
+    };
+    s.forRanges(n, n, 16, Work{ .s = s, .weights = weights, .x = x }, Work.range);
+}
+
+/// hidden += result, for each of `n` tokens.
+fn addResult(s: *Session, n: usize) void {
+    const Work = struct {
+        fn range(c: *Session, begin: usize, end: usize, _: usize) void {
+            const width = c.model.settings.width;
+            for (begin..end) |i| c.kernels.add(row(c.hidden, i, width), row(c.result, i, width));
+        }
+    };
+    s.forRanges(n, n, 16, s, Work.range);
+}
+
+const Product = struct { matrix: Matrix, out: []f32 };
+
+/// Multiplies several matrices with the same `n` rows of input.
+fn multiply(s: *Session, n: usize, x: []const f32, products: []const Product) void {
+    const Work = struct {
+        s: *Session,
+        n: usize,
+        x: []const f32,
+        products: []const Product,
+        /// Pieces of all products together.
+        pieces: usize,
+
+        /// Few enough tokens that their quantised values stay in the second-level cache.
+        const block = 128;
+
+        fn quantize(c: @This(), begin: usize, end: usize, _: usize) void {
+            const cols = c.products[0].matrix.cols;
+            for (begin..end) |i| {
+                const values = c.x[i * cols ..][0..cols];
+                if (c.uses(.q8k)) c.s.kernels.quantizeQ8K(values, c.s.quantized[i * (cols / 256) ..][0 .. cols / 256]);
+                if (c.uses(.q8_0)) c.s.kernels.quantizeQ80(values, c.s.quantized_q8_0[i * (cols / 32) ..][0 .. cols / 32]);
+            }
+        }
+
+        fn uses(c: @This(), form: Format.InputForm) bool {
+            for (c.products) |p| if (p.matrix.format.inputForm() == form) return true;
+            return false;
+        }
+
+        /// Item i is one piece for one block of tokens.
+        fn range(c: @This(), begin: usize, end: usize, _: usize) void {
+            if (c.s.isCancelled()) return;
+            for (begin..end) |item| {
+                const first = item / c.pieces * block;
+                const count = @min(block, c.n - first);
+                var piece = item % c.pieces;
+                const product = for (c.products) |p| {
+                    const own = kernels.Kernels.pieces(p.matrix);
+                    if (piece < own) break p;
+                    piece -= own;
+                } else unreachable;
+                const m = product.matrix;
+                c.s.kernels.multiplyPiece(
+                    m,
+                    piece,
+                    .{ .floats = c.x, .q8k = c.s.quantized, .q8_0 = c.s.quantized_q8_0, .first = first },
+                    count,
+                    product.out.ptr + first * m.rows,
+                );
+            }
+        }
+    };
+    var pieces: usize = 0;
+    for (products) |p| {
+        std.debug.assert(p.matrix.cols == products[0].matrix.cols and p.out.len >= n * p.matrix.rows);
+        pieces += kernels.Kernels.pieces(p.matrix);
+    }
+    const work: Work = .{ .s = s, .n = n, .x = x, .products = products, .pieces = pieces };
+    if (work.uses(.q8k) or work.uses(.q8_0)) s.forRanges(n, n, 8, work, Work.quantize);
+    const items = pieces * (std.math.divCeil(usize, n, Work.block) catch unreachable);
+    // Small enough to share work evenly between fast and slow cores, and large enough that
+    // claiming pieces costs little.
+    const size = if (n == 1) @max(1, items / (16 * s.threadsFor(n))) else 4;
+    s.forRanges(n, items, size, work, Work.range);
+}
+
+/// hidden += attention(norm(hidden)), for each of `n` tokens.
+fn attention(s: *Session, layer: *const Layer, index: usize, n: usize) void {
+    normalise(s, layer.attn_norm, s.hidden, n);
+    multiply(s, n, s.normed, &.{
+        .{ .matrix = layer.attn_q, .out = s.query },
+        .{ .matrix = layer.attn_k, .out = s.key },
+        .{ .matrix = layer.attn_v, .out = s.value },
+    });
+    const work: Heads = .{ .s = s, .layer = layer, .index = index, .n = n };
+    s.forRanges(n, n, 8, work, Heads.prepare);
+    s.forRanges(n, s.model.settings.heads * n, 16, work, Heads.attend);
+    multiply(s, n, s.attended, &.{.{ .matrix = layer.attn_output, .out = s.result }});
+    addResult(s, n);
+}
+
+const Heads = struct {
+    s: *Session,
+    layer: *const Layer,
+    index: usize,
+    n: usize,
+
+    /// Rotates queries and keys, and stores keys and values in the cache.
+    fn prepare(c: Heads, begin: usize, end: usize, _: usize) void {
+        const s = c.s;
+        const k = s.kernels;
+        const settings = &s.model.settings;
+        const size: usize = settings.head_size;
+        const rotate = switch (settings.architecture) {
+            .qwen3 => k.rotateHalves,
+            .mistral3 => k.rotateNeighbours,
+        };
+        for (begin..end) |i| {
+            const position = s.position + i;
+            const cos = row(s.cos, i, size / 2);
+            const sin = row(s.sin, i, size / 2);
+            for (0..settings.kv_heads) |h| {
+                const key = row(s.key, i * settings.kv_heads + h, size);
+                if (c.layer.attn_k_norm) |norm| k.rmsNorm(key, norm, settings.norm_epsilon, key);
+                rotate(key, cos, sin);
+                k.toF16(key, s.cacheRows(s.cached_keys, c.index, h, position, 1));
+                k.toF16(row(s.value, i * settings.kv_heads + h, size), s.cacheRows(s.cached_values, c.index, h, position, 1));
+            }
+            const temperature = attentionTemperature(settings, position);
+            for (0..settings.heads) |h| {
+                const query = row(s.query, i * settings.heads + h, size);
+                if (c.layer.attn_q_norm) |norm| k.rmsNorm(query, norm, settings.norm_epsilon, query);
+                rotate(query, cos, sin);
+                if (temperature != 1) for (query) |*q| {
+                    q.* *= temperature;
+                };
+                // The reference also rounds the query to F16 before comparing it with the keys.
+                {}
+            }
+        }
+    }
+
+    /// Item i is one head of one token.
+    fn attend(c: Heads, begin: usize, end: usize, thread: usize) void {
+        const s = c.s;
+        if (s.isCancelled()) return;
+        const k = s.kernels;
+        const settings = &s.model.settings;
+        const size: usize = settings.head_size;
+        const scale = 1 / @sqrt(@as(f32, @floatFromInt(size)));
+        for (begin..end) |item| {
+            const h = item / c.n;
+            const i = item % c.n;
+            const positions = s.position + i + 1;
+            const kv_head = h / (settings.heads / settings.kv_heads);
+            const weights = s.attention_weights[thread * s.context ..][0..positions];
+            k.dotKeys(s.cacheRows(s.cached_keys, c.index, kv_head, 0, positions), row(s.query, i * settings.heads + h, size), scale, weights);
+            k.softmax(weights);
+            k.mixValues(s.cacheRows(s.cached_values, c.index, kv_head, 0, positions), weights, row(s.attended, i * settings.heads + h, size));
+        }
+    }
+};
+
+/// Grows with the logarithm of the number of original contexts before `position`.
+fn attentionTemperature(c: *const Settings, position: usize) f32 {
+    if (c.temperature_scale == 0) return 1;
+    const contexts: f64 = @floatFromInt(position / c.position_scaling.?.original_context);
+    return @floatCast(@log(contexts + 1) * c.temperature_scale + 1);
+}
+
+/// hidden += down(silu(gate(x)) * up(x)) with x = norm(hidden), for each of `n` tokens.
+fn feedForward(s: *Session, layer: *const Layer, n: usize) void {
+    normalise(s, layer.ffn_norm, s.hidden, n);
+    multiply(s, n, s.normed, &.{
+        .{ .matrix = layer.ffn_gate, .out = s.gate },
+        .{ .matrix = layer.ffn_up, .out = s.up },
+    });
+    const Gate = struct {
+        fn range(c: *Session, begin: usize, end: usize, _: usize) void {
+            const width = c.model.settings.ff_width;
+            for (begin..end) |i| c.kernels.siluGate(row(c.gate, i, width), row(c.up, i, width), row(c.up, i, width));
+        }
+    };
+    s.forRanges(n, n, 4, s, Gate.range);
+    multiply(s, n, s.up, &.{.{ .matrix = layer.ffn_down, .out = s.result }});
+    addResult(s, n);
 }

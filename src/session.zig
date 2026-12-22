@@ -5,7 +5,10 @@ const Diagnostic = @import("Diagnostic.zig");
 const forward = @import("forward.zig");
 const Kernels = @import("kernels/kernels.zig").Kernels;
 const Q8K = @import("kernels/kernels.zig").Q8K;
+const Q8_0 = @import("kernels/kernels.zig").Q8_0;
 const Model = @import("model.zig").Model;
+const Pool = @import("threads.zig").Pool;
+const Runtime = @import("runtime.zig").Runtime;
 const Token = @import("tokenizer.zig").Token;
 
 pub const default_context = 4096;
@@ -17,6 +20,17 @@ pub const Options = struct {
     batch: u32 = default_batch,
     /// Set to true by another thread or a signal handler to stop the calculation.
     cancel: ?*const std.atomic.Value(bool) = null,
+    /// Null means that the calling thread does all the work.
+    pool: ?*Pool = null,
+    threads: usize = 1,
+    threads_batch: usize = 1,
+    /// The largest number of tokens for which `processAll` can return scores.
+    score_rows: u32 = 1,
+
+    /// The options that run a session on the threads of `runtime`.
+    pub fn on(runtime: *const Runtime) Options {
+        return .{ .pool = runtime.pool, .threads = runtime.threads, .threads_batch = runtime.threads_batch };
+    }
 };
 
 /// Creation is the only step that allocates. The slices from `hidden` on are scratch memory.
@@ -26,16 +40,21 @@ pub const Session = struct {
     cancel: ?*const std.atomic.Value(bool),
     context: u32,
     batch: u32,
+    score_rows: u32,
+    pool: ?*Pool,
+    threads: usize,
+    threads_batch: usize,
     /// Number of tokens in the cache.
     position: u32 = 0,
 
     /// Indexed by layer, then key/value head, then position; see `cacheRow`.
     cached_keys: []f16,
     cached_values: []f16,
-    /// The output scores of the last processed token, one for each token of the vocabulary.
+    /// The output scores of the last processed tokens, one row of the vocabulary's size for each.
     scores: []f32,
 
-    /// The state between layers, for each token of a batch.
+    // From here on, each buffer has a row for each token of a batch.
+    /// The state between layers.
     hidden: []f32,
     normed: []f32,
     result: []f32,
@@ -47,9 +66,12 @@ pub const Session = struct {
     up: []f32,
     cos: []f32,
     sin: []f32,
+    /// One row for each thread.
     attention_weights: []f32,
-    query_f16: []f16,
+    /// The input of a product in the forms of `Format.InputForm`. Only those that the model
+    /// uses have memory.
     quantized: []Q8K,
+    quantized_q8_0: []Q8_0,
 
     pub const InitError = error{ ContextTooLarge, OutOfMemory };
 
@@ -73,8 +95,12 @@ pub const Session = struct {
         s.context = context;
         s.batch = std.math.clamp(options.batch, 1, context);
         s.position = 0;
+        s.pool = options.pool;
+        s.threads = options.threads;
+        s.threads_batch = options.threads_batch;
+        s.score_rows = std.math.clamp(options.score_rows, 1, s.batch);
 
-        const sizes: Sizes = .init(model, s.context, s.batch);
+        const sizes: Sizes = .init(model, s.context, s.batch, s.score_rows, @max(s.threads, s.threads_batch));
         var done: usize = 0;
         errdefer inline for (buffers, 0..) |name, i| {
             if (i < done) gpa.free(@field(s, name));
@@ -97,9 +123,10 @@ pub const Session = struct {
     }
 
     /// The memory that `init` would reserve, in bytes.
-    pub fn requiredBytes(model: *const Model, context: ?u32) u64 {
-        const c = context orelse @min(default_context, model.settings.context_limit);
-        return Sizes.init(model, c, @min(default_batch, c)).bytes();
+    pub fn requiredBytes(model: *const Model, options: Options) u64 {
+        const c = options.context orelse @min(default_context, model.settings.context_limit);
+        const batch = std.math.clamp(options.batch, 1, @max(1, c));
+        return Sizes.init(model, c, batch, options.score_rows, @max(options.threads, options.threads_batch)).bytes();
     }
 
     /// Adds `tokens` to the context, and returns the scores for the token that follows them. The
@@ -112,17 +139,51 @@ pub const Session = struct {
         while (rest.len > 0) {
             const part = rest[0..@min(rest.len, s.batch)];
             rest = rest[part.len..];
-            try forward.run(s, part, rest.len == 0);
+            try forward.run(s, part, @intFromBool(rest.len == 0));
             s.position += @intCast(part.len);
         }
-        return s.scores;
+        return s.scores[0..s.model.settings.vocabulary];
     }
 
-    /// The place in `cache` for one head at one position.
-    pub fn cacheRow(s: *const Session, cache: []f16, layer: usize, head: usize, position: usize) []f16 {
+    /// Like `process`, but returns a row of scores for each of the tokens. There may be at most
+    /// `score_rows` of them.
+    pub fn processAll(s: *Session, tokens: []const Token) error{Interrupted}![]const f32 {
+        std.debug.assert(tokens.len > 0 and tokens.len <= s.score_rows and tokens.len <= s.context - s.position);
+        try forward.run(s, tokens, tokens.len);
+        s.position += @intCast(tokens.len);
+        return s.scores[0 .. tokens.len * s.model.settings.vocabulary];
+    }
+
+    /// The place in `cache` for `count` positions of one head.
+    pub fn cacheRows(s: *const Session, cache: []f16, layer: usize, head: usize, position: usize, count: usize) []f16 {
         const c = &s.model.settings;
         const row = (layer * c.kv_heads + head) * s.context + position;
-        return cache[row * c.head_size ..][0..c.head_size];
+        return cache[row * c.head_size ..][0 .. count * c.head_size];
+    }
+
+    pub fn threadsFor(s: *const Session, tokens: usize) usize {
+        return if (tokens == 1) s.threads else s.threads_batch;
+    }
+
+    /// See `Pool.forRanges`. `tokens` is the number of tokens in the batch.
+    pub fn forRanges(
+        s: *const Session,
+        tokens: usize,
+        items: usize,
+        piece: usize,
+        context: anytype,
+        comptime function: fn (context: @TypeOf(context), begin: usize, end: usize, thread: usize) void,
+    ) void {
+        if (s.pool) |pool| return pool.forRanges(s.threadsFor(tokens), items, piece, context, function);
+        if (items > 0) function(context, 0, items, 0);
+    }
+
+    pub fn isCancelled(s: *const Session) bool {
+        return if (s.cancel) |cancel| cancel.load(.monotonic) else false;
+    }
+
+    pub fn checkCancelled(s: *const Session) error{Interrupted}!void {
+        if (s.isCancelled()) return error.Interrupted;
     }
 };
 
@@ -151,10 +212,10 @@ const Sizes = struct {
     cos: usize,
     sin: usize,
     attention_weights: usize,
-    query_f16: usize,
     quantized: usize,
+    quantized_q8_0: usize,
 
-    fn init(model: *const Model, context: u32, batch: u32) Sizes {
+    fn init(model: *const Model, context: u32, batch: u32, score_rows: usize, threads: usize) Sizes {
         const c = &model.settings;
         const width: usize = c.width;
         const heads = @as(usize, c.heads) * c.head_size;
@@ -163,22 +224,22 @@ const Sizes = struct {
         return .{
             .cached_keys = cache,
             .cached_values = cache,
-            .scores = c.vocabulary,
+            .scores = @as(usize, c.vocabulary) * score_rows,
             .hidden = width * batch,
-            .normed = width,
-            .result = width,
-            .query = heads,
-            .key = kv_heads,
-            .value = kv_heads,
-            .attended = heads,
-            .gate = c.ff_width,
-            .up = c.ff_width,
-            .cos = c.head_size / 2,
-            .sin = c.head_size / 2,
-            .attention_weights = context,
-            .query_f16 = c.head_size,
-            // The longest vector that is multiplied by a quantised matrix.
-            .quantized = @max(width, heads, c.ff_width) / 256,
+            .normed = width * batch,
+            .result = width * batch,
+            .query = heads * batch,
+            .key = kv_heads * batch,
+            .value = kv_heads * batch,
+            .attended = heads * batch,
+            .gate = @as(usize, c.ff_width) * batch,
+            .up = @as(usize, c.ff_width) * batch,
+            .cos = @as(usize, c.head_size / 2) * batch,
+            .sin = @as(usize, c.head_size / 2) * batch,
+            .attention_weights = context * threads,
+            // For the longest vector that is multiplied by a quantised matrix.
+            .quantized = if (model.usesInput(.q8k)) @max(width, heads, c.ff_width) / 256 * batch else 0,
+            .quantized_q8_0 = if (model.usesInput(.q8_0)) @max(width, heads, c.ff_width) / 32 * batch else 0,
         };
     }
 

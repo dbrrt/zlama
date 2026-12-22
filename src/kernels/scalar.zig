@@ -5,6 +5,8 @@
 
 const std = @import("std");
 const formats = @import("formats.zig");
+const pack = @import("../pack.zig");
+const PositionScaling = @import("../model.zig").PositionScaling;
 
 /// 256 activation values as 8-bit integers: value = d * q.
 pub const Q8K = struct {
@@ -41,6 +43,47 @@ pub fn quantizeQ8K(x: []const f32, out: []Q8K) void {
         }
         block.d = 1 / inverse;
     }
+}
+
+/// Quantises for products with Q8_0 weights, which use Q8_0 on both sides.
+pub fn quantizeQ80(x: []const f32, out: []formats.Q8_0) void {
+    std.debug.assert(x.len == out.len * 32);
+    for (out, 0..) |*block, b| {
+        const values = x[b * 32 ..][0..32];
+        var largest: f32 = 0;
+        for (values) |v| largest = @max(largest, @abs(v));
+        block.d = @floatCast(largest / 127);
+        const inverse = if (largest == 0) 0 else 127 / largest;
+        for (&block.q, values) |*q, v| q.* = @intCast(nearest(v * inverse));
+    }
+}
+
+pub fn dotQ80(weights: []const formats.Q8_0, x: []const formats.Q8_0) f32 {
+    var total: f32 = 0;
+    for (weights, x) |*w, *a| {
+        var sum: i32 = 0;
+        for (w.q, a.q) |qw, qa| sum += @as(i32, qw) * qa;
+        total += @as(f32, @floatFromInt(sum)) * (@as(f32, w.d) * @as(f32, a.d));
+    }
+    return total;
+}
+
+pub fn dotQ5K(weights: []const formats.Q5K, x: []const Q8K) f32 {
+    var total: f32 = 0;
+    for (weights, x) |*w, *a| {
+        var sum: i32 = 0;
+        var min_sum: i32 = 0;
+        for (0..8) |g| {
+            var group: i32 = 0;
+            for (g * 32..(g + 1) * 32) |column| group += @as(i32, w.value(column)) * a.q[column];
+            const sm = w.scaleMin(@intCast(g));
+            sum += @as(i32, sm.scale) * group;
+            min_sum += @as(i32, sm.min) * (@as(i32, a.sums[2 * g]) + a.sums[2 * g + 1]);
+        }
+        total += a.d * @as(f32, w.d) * @as(f32, @floatFromInt(sum));
+        total -= a.d * @as(f32, w.dmin) * @as(f32, @floatFromInt(min_sum));
+    }
+    return total;
 }
 
 pub fn dotQ4K(weights: []const formats.Q4K, x: []const Q8K) f32 {
@@ -87,15 +130,63 @@ pub fn dotF32(a: []const f32, b: []const f32) f32 {
     return @floatCast(sum);
 }
 
-pub fn dotF16(a: []const f16, b: []const f16) f32 {
-    var sum: f64 = 0;
-    for (a, b) |x, y| sum += @as(f64, @as(f32, x) * @as(f32, y));
-    return @floatCast(sum);
+/// The product of 8 packed rows with each of `rows` activation rows, which lie one after another in
+/// `x`. The 8 results for activation row i go to `out[i * stride]` and the places after it.
+pub fn packedQ4K(blocks: []const pack.Q4Kx8, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void {
+    packedWithMinimums(pack.Q4Kx8, blocks, x, rows, out, stride);
 }
 
-/// out += scale * x
-pub fn addScaledF16(out: []f32, x: []const f16, scale: f32) void {
-    for (out, x) |*o, v| o.* += scale * @as(f32, v);
+fn packedWithMinimums(comptime P: type, blocks: []const P, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void {
+    for (0..rows) |i| for (0..pack.rows_per_group) |r| {
+        var total: f32 = 0;
+        for (blocks, x[i * blocks.len ..][0..blocks.len]) |*w, *a| {
+            var sum: i32 = 0;
+            var min_sum: i32 = 0;
+            for (0..8) |g| {
+                var group: i32 = 0;
+                for (g * 32..(g + 1) * 32) |column| group += w.value(r, column) * a.q[column];
+                sum += @as(i32, w.scales[g][r]) * group;
+                min_sum += @as(i32, w.mins[g / 2][r][g % 2]) * (@as(i32, a.sums[2 * g]) + a.sums[2 * g + 1]);
+            }
+            total += a.d * @as(f32, w.d[r]) * @as(f32, @floatFromInt(sum));
+            total -= a.d * @as(f32, w.dmin[r]) * @as(f32, @floatFromInt(min_sum));
+        }
+        out[i * stride + r] = total;
+    };
+}
+
+/// Like `packedQ4K`.
+pub fn packedQ6K(blocks: []const pack.Q6Kx8, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void {
+    for (0..rows) |i| for (0..pack.rows_per_group) |r| {
+        var total: f32 = 0;
+        for (blocks, x[i * blocks.len ..][0..blocks.len]) |*w, *a| {
+            var sum: i32 = 0;
+            for (0..16) |g| {
+                var group: i32 = 0;
+                for (g * 16..(g + 1) * 16) |column| group += w.value(r, column) * a.q[column];
+                sum += @as(i32, w.scales[g][r]) * group;
+            }
+            total += a.d * @as(f32, w.d[r]) * @as(f32, @floatFromInt(sum));
+        }
+        out[i * stride + r] = total;
+    };
+}
+
+/// out[i] = scale * (key i . query). The keys lie one after another.
+pub fn dotKeys(keys: []const f16, query: []const f32, scale: f32, out: []f32) void {
+    for (out, 0..) |*o, i| {
+        var sum: f64 = 0;
+        for (keys[i * query.len ..][0..query.len], query) |k, q| sum += @as(f64, @as(f32, k) * q);
+        o.* = scale * @as(f32, @floatCast(sum));
+    }
+}
+
+/// out = the sum of weight i * value i. The values lie one after another.
+pub fn mixValues(values: []const f16, weights: []const f32, out: []f32) void {
+    @memset(out, 0);
+    for (weights, 0..) |w, i| {
+        for (out, values[i * out.len ..][0..out.len]) |*o, v| o.* += w * @as(f32, v);
+    }
 }
 
 pub fn toF16(x: []const f32, out: []f16) void {
@@ -112,24 +203,61 @@ pub fn rmsNorm(x: []const f32, weights: []const f32, epsilon: f32, out: []f32) v
 }
 
 /// The cosine and sine for each pair of values in a head, at one position.
-pub fn rotaryAngles(position: u32, base: f32, cos: []f32, sin: []f32) void {
-    const step = std.math.pow(f32, base, -1.0 / @as(f32, @floatFromInt(cos.len)));
+pub fn rotaryAngles(position: u32, base: f32, scaling: ?PositionScaling, cos: []f32, sin: []f32) void {
+    const size: f32 = @floatFromInt(2 * cos.len);
+    const step = std.math.pow(f32, base, -2 / size);
     // Repeated multiplication rounds the same way as the reference.
     var angle: f32 = @floatFromInt(position);
-    for (cos, sin) |*c, *s| {
+    if (scaling) |y| {
+        const low = @max(0, @floor(rampEdge(y, y.beta_fast, size, base)));
+        const high = @min(size - 1, @ceil(rampEdge(y, y.beta_slow, size, base)));
+        const magnitude = yarnMagnitude(y);
+        for (cos, sin, 0..) |*c, *s, i| {
+            const distance = (@as(f32, @floatFromInt(i)) - low) / @max(0.001, high - low);
+            const unscaled = 1 - std.math.clamp(distance, 0, 1);
+            const slowed = 1 / y.factor * angle;
+            const mixed = slowed * (1 - unscaled) + angle * unscaled;
+            c.* = @cos(mixed) * magnitude;
+            s.* = @sin(mixed) * magnitude;
+            angle *= step;
+        }
+    } else for (cos, sin) |*c, *s| {
         c.* = @cos(angle);
         s.* = @sin(angle);
         angle *= step;
     }
 }
 
-/// Rotates value i of the first half together with value i of the second half.
-pub fn rotate(x: []f32, cos: []const f32, sin: []const f32) void {
+/// The pair that turns `rotations` times over the original context.
+fn rampEdge(y: PositionScaling, rotations: f32, size: f32, base: f32) f32 {
+    const context: f32 = @floatFromInt(y.original_context);
+    return size * @log(context / (rotations * 2 * std.math.pi)) / (2 * @log(base));
+}
+
+/// YaRN lengthens the rotated values by 1 + 0.1 ln(factor), and models can cancel that with their
+/// log multiplier.
+fn yarnMagnitude(y: PositionScaling) f32 {
+    const usual = 1 + 0.1 * @log(y.factor);
+    return usual / (1 + 0.1 * y.log_multiplier * @log(y.factor));
+}
+
+/// Rotates value i of the first half together with value i of the second half, as Qwen3 does.
+pub fn rotateHalves(x: []f32, cos: []const f32, sin: []const f32) void {
     const half = x.len / 2;
     for (x[0..half], x[half..], cos, sin) |*a, *b, c, s| {
         const old_a = a.*;
         a.* = old_a * c - b.* * s;
         b.* = old_a * s + b.* * c;
+    }
+}
+
+/// Rotates value 2i together with value 2i + 1, as Mistral 3 does.
+pub fn rotateNeighbours(x: []f32, cos: []const f32, sin: []const f32) void {
+    for (cos, sin, 0..) |c, s, i| {
+        const a = x[2 * i];
+        const b = x[2 * i + 1];
+        x[2 * i] = a * c - b * s;
+        x[2 * i + 1] = a * s + b * c;
     }
 }
 
@@ -197,7 +325,7 @@ test "quantised products equal products of the decoded values" {
     var a: [2]Q8K = undefined;
     quantizeQ8K(&x, &a);
 
-    inline for (.{ formats.Q4K, formats.Q6K }, .{ dotQ4K, dotQ6K }) |Block, dot| {
+    inline for (.{ formats.Q4K, formats.Q5K, formats.Q6K }, .{ dotQ4K, dotQ5K, dotQ6K }) |Block, dot| {
         var weights: [2]Block = undefined;
         for (&weights) |*w| w.* = randomBlock(Block, random);
         var expected: f64 = 0;
@@ -210,12 +338,28 @@ test "quantised products equal products of the decoded values" {
     }
 }
 
+test "Q8_0 activations and products" {
+    var x: [64]f32 = @splat(0);
+    x[0] = 2;
+    x[1] = -2;
+    x[2] = 1;
+    var a: [2]formats.Q8_0 = undefined;
+    quantizeQ80(&x, &a);
+    try expectEqual(@as(f16, 2.0 / 127.0), a[0].d);
+    try expectEqual([4]i8{ 127, -127, 64, 0 }, a[0].q[0..4].*); // 63.5 rounds to the even neighbour
+    try expectEqual(formats.Q8_0{ .d = 0, .q = @splat(0) }, a[1]);
+
+    const w: [2]formats.Q8_0 = .{ .{ .d = 0.5, .q = @splat(-128) }, .{ .d = 1, .q = @splat(1) } };
+    try expectApprox(-128 * 64 * 0.5 * 2.0 / 127.0, dotQ80(&w, &a), 0.05);
+}
+
 test "small products" {
     try expectEqual(1 * 4 + 2 * 5 - 3 * 6, dotF32(&.{ 1, 2, 3 }, &.{ 4, 5, -6 }));
-    try expectEqual(0.5 * 4 + 2 * 0.25, dotF16(&.{ 0.5, 2 }, &.{ 4, 0.25 }));
-    var out = [_]f32{ 1, 1 };
-    addScaledF16(&out, &.{ 2, -4 }, 0.5);
-    try expectEqual([_]f32{ 2, -1 }, out);
+    var out: [2]f32 = undefined;
+    dotKeys(&.{ 0.5, 2, 1, -1 }, &.{ 4, 0.25 }, 2, &out);
+    try expectEqual([_]f32{ 5, 7.5 }, out);
+    mixValues(&.{ 2, -4, 1, 1 }, &.{ 0.5, 3 }, &out);
+    try expectEqual([_]f32{ 4, 1 }, out);
 }
 
 test "norm" {
@@ -229,15 +373,36 @@ test "norm" {
 test "rotary encoding" {
     var cos: [2]f32 = undefined;
     var sin: [2]f32 = undefined;
-    rotaryAngles(3, 100, &cos, &sin);
+    rotaryAngles(3, 100, null, &cos, &sin);
     // The second pair turns 100^(-1/2) = 1/10 as fast as the first.
     try expectApprox(@cos(3.0), cos[0], 1e-6);
     try expectApprox(@sin(0.3), sin[1], 1e-6);
 
     // A quarter turn takes (a, b) to (-b, a). The pairs are (1, 3) and (2, 4).
     var x = [_]f32{ 1, 2, 3, 4 };
-    rotate(&x, &.{ 0, 1 }, &.{ 1, 0 });
+    rotateHalves(&x, &.{ 0, 1 }, &.{ 1, 0 });
     try expectEqual([_]f32{ -3, 2, 1, 4 }, x);
+    // Here the pairs are (1, 2) and (3, 4).
+    x = .{ 1, 2, 3, 4 };
+    rotateNeighbours(&x, &.{ 0, 1 }, &.{ 1, 0 });
+    try expectEqual([_]f32{ -2, 1, 3, 4 }, x);
+}
+
+test "scaled rotary encoding" {
+    // The settings of Ministral 3 with a head of 128 values.
+    const y: PositionScaling = .{ .factor = 16, .original_context = 16384, .beta_fast = 32, .beta_slow = 1, .log_multiplier = 1 };
+    var cos: [64]f32 = undefined;
+    var sin: [64]f32 = undefined;
+    rotaryAngles(5, 1e6, y, &cos, &sin);
+    // The multiplier cancels the change in length.
+    for (cos, sin) |c, s| try expectApprox(1, c * c + s * s, 1e-5);
+    // The ramp covers pairs 20 to 37. The first pair is unchanged and the last is 16 times slower.
+    try expectApprox(@sin(5.0), sin[0], 1e-6);
+    try expectApprox(5.0 / 16.0 * std.math.pow(f32, 1e6, -63.0 / 64.0), sin[63], 1e-10);
+
+    rotaryAngles(5, 1e6, .{ .factor = 16, .original_context = 16384, .beta_fast = 32, .beta_slow = 1, .log_multiplier = 0 }, &cos, &sin);
+    const length = 1 + 0.1 * @log(16.0);
+    try expectApprox(length * @cos(5.0), cos[0], 1e-6);
 }
 
 test "softmax and gate" {

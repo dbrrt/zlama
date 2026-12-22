@@ -1,0 +1,190 @@
+//! Compares every fast kernel with its scalar version, on random and extreme inputs and on lengths
+//! that are not a multiple of the vector width.
+
+const std = @import("std");
+const zlama = @import("zlama");
+const pack = zlama.pack;
+const scalar = zlama.kernels.Kernels.scalar;
+const best = zlama.kernels.Kernels.best;
+const Q8K = zlama.kernels.Q8K;
+const gpa = std.testing.allocator;
+
+var prng: std.Random.DefaultPrng = .init(0x7a6c616d61);
+const random = prng.random();
+
+const lengths = [_]usize{ 1, 7, 8, 9, 31, 32, 33, 64, 100, 128, 200, 257 };
+
+/// Relative to the largest value that takes part in a sum.
+fn expectClose(expected: []const f32, actual: []const f32, scale: f32, tolerance: f32) !void {
+    for (expected, actual, 0..) |e, a, i| {
+        if (@abs(e - a) <= tolerance * scale) continue;
+        std.debug.print("value {d}: expected {e}, found {e}, tolerance {e}\n", .{ i, e, a, tolerance * scale });
+        return error.TooDifferent;
+    }
+}
+
+fn fill(x: []f32, scale: f32) void {
+    for (x) |*v| v.* = random.floatNorm(f32) * scale;
+}
+
+fn randomActivations(rows: []Q8K, extreme: bool) !void {
+    const x = try gpa.alloc(f32, rows.len * 256);
+    defer gpa.free(x);
+    // Equal magnitudes give the largest possible integers.
+    for (x) |*v| v.* = if (extreme) (if (random.boolean()) 1 else -1) else random.floatNorm(f32);
+    scalar.quantizeQ8K(x, rows);
+}
+
+test "quantised products are exactly equal" {
+    inline for (.{ pack.Q4Kx8, pack.Q6Kx8 }, .{ "packedQ4K", "packedQ6K" }) |P, name| {
+        for ([_]usize{ 1, 3 }) |blocks| for ([_]usize{ 1, 2, 4, 5, 11 }) |rows| for (0..8) |round| {
+            const extreme = round < 2;
+            const w = try gpa.alloc(P, blocks);
+            defer gpa.free(w);
+            random.bytes(std.mem.sliceAsBytes(w));
+            for (w) |*block| {
+                if (extreme) @memset(std.mem.asBytes(block), if (round == 0) 0xFF else 0x80);
+                // Weights use 6 bits for these scales.
+                if (@hasField(P, "mins")) {
+                    for (&block.scales) |*s| for (s) |*v| {
+                        v.* &= 63;
+                    };
+                    for (std.mem.asBytes(&block.mins)) |*v| v.* &= 63;
+                    for (&block.dmin) |*d| d.* = @floatCast(random.float(f32));
+                }
+                for (&block.d) |*d| d.* = @floatCast(random.float(f32));
+            }
+            const x = try gpa.alloc(Q8K, rows * blocks);
+            defer gpa.free(x);
+            try randomActivations(x, extreme);
+            // Space between the results shows whether a kernel writes outside its own.
+            const stride = 11;
+            const expected = try gpa.alloc(f32, rows * stride);
+            defer gpa.free(expected);
+            const actual = try gpa.alloc(f32, rows * stride);
+            defer gpa.free(actual);
+            @memset(expected, 42);
+            @memset(actual, 42);
+            @field(scalar, name)(w, x.ptr, rows, expected.ptr, stride);
+            @field(best, name)(w, x.ptr, rows, actual.ptr, stride);
+            try std.testing.expectEqualSlices(f32, expected, actual);
+        };
+    }
+}
+
+test "packed and stored weights give equal products" {
+    inline for (.{ pack.Q4Kx8, pack.Q6Kx8 }, .{ .q4_k, .q6_k }) |P, format| {
+        const rows = 13;
+        const source = try gpa.alloc(P.Source, rows * 2);
+        defer gpa.free(source);
+        random.bytes(std.mem.sliceAsBytes(source));
+        for (source) |*block| {
+            block.d = 0.01;
+            if (@hasField(P.Source, "dmin")) block.dmin = 0.02;
+        }
+        var m: zlama.model.Matrix = .{ .format = format, .rows = rows, .cols = 512, .data = std.mem.sliceAsBytes(source) };
+        var x: [6]Q8K = undefined;
+        try randomActivations(&x, false);
+        var expected: [3 * rows]f32 = undefined;
+        var actual: [3 * rows]f32 = undefined;
+        for (0..2) |piece| scalar.multiplyPiece(m, piece, .{ .q8k = &x }, 3, &expected);
+
+        const groups = try gpa.alignedAlloc(u8, .@"32", pack.packedBytes(m));
+        defer gpa.free(groups);
+        pack.packGroups(m, groups, 0, 1);
+        m.groups = groups;
+        for (0..2) |piece| best.multiplyPiece(m, piece, .{ .q8k = &x }, 3, &actual);
+        try std.testing.expectEqualSlices(f32, &expected, &actual);
+    }
+}
+
+test "activation quantisation is exactly equal" {
+    var x: [512]f32 = undefined;
+    for (0..200) |round| {
+        fill(&x, if (round % 2 == 0) 1 else 1e-20);
+        // The largest magnitude twice, with both signs, and a block of zeros.
+        if (round % 5 == 0) {
+            x[random.uintLessThan(usize, 256)] = 9;
+            x[random.uintLessThan(usize, 256)] = -9;
+        }
+        if (round % 7 == 0) @memset(x[256..], 0);
+        var expected: [2]Q8K = undefined;
+        var actual: [2]Q8K = undefined;
+        scalar.quantizeQ8K(&x, &expected);
+        best.quantizeQ8K(&x, &actual);
+        try std.testing.expectEqualDeep(expected, actual);
+    }
+}
+
+test "floating-point operations" {
+    for (lengths) |n| for ([_]f32{ 1, 30 }) |scale| {
+        const buffers = try gpa.alloc(f32, 6 * n);
+        defer gpa.free(buffers);
+        const a = buffers[0..n];
+        const b = buffers[n..][0..n];
+        const expected = buffers[2 * n ..][0..n];
+        const actual = buffers[3 * n ..][0..n];
+        fill(a, scale);
+        fill(b, 1);
+        const size: f32 = @floatFromInt(n);
+
+        // Rounding errors add up over the length, at about 6e-8 of the products each.
+        try expectClose(&.{scalar.dotF32(a, b)}, &.{best.dotF32(a, b)}, scale * size, 1e-6);
+
+        scalar.rmsNorm(a, b, 1e-6, expected);
+        best.rmsNorm(a, b, 1e-6, actual);
+        try expectClose(expected, actual, 5, 1e-6);
+
+        // The exponential is within 2 units in the last place.
+        scalar.siluGate(a, b, expected);
+        best.siluGate(a, b, actual);
+        try expectClose(expected, actual, 5 * scale, 1e-6);
+
+        @memcpy(expected, a);
+        @memcpy(actual, a);
+        scalar.softmax(expected);
+        best.softmax(actual);
+        try expectClose(expected, actual, 1, 1e-6);
+
+        const half = try gpa.alloc(f16, 2 * n);
+        defer gpa.free(half);
+        scalar.toF16(a, half[0..n]);
+        best.toF16(a, half[n..]);
+        try std.testing.expectEqualSlices(f16, half[0..n], half[n..]);
+    };
+}
+
+test "attention over the cache" {
+    for (lengths) |size| for ([_]usize{ 1, 5, 64, 130 }) |positions| {
+        const cache = try gpa.alloc(f16, size * positions);
+        defer gpa.free(cache);
+        for (cache) |*v| v.* = @floatCast(random.floatNorm(f32));
+        const x = try gpa.alloc(f32, 3 * @max(size, positions));
+        defer gpa.free(x);
+        const n = x.len / 3;
+        fill(x[0..n], 1);
+        scalar.dotKeys(cache, x[0..size], 0.5, x[n..][0..positions]);
+        best.dotKeys(cache, x[0..size], 0.5, x[2 * n ..][0..positions]);
+        try expectClose(x[n..][0..positions], x[2 * n ..][0..positions], @floatFromInt(size), 1e-6);
+
+        scalar.mixValues(cache, x[0..positions], x[n..][0..size]);
+        best.mixValues(cache, x[0..positions], x[2 * n ..][0..size]);
+        try expectClose(x[n..][0..size], x[2 * n ..][0..size], @floatFromInt(positions), 1e-6);
+    };
+}
+
+test "extreme inputs of softmax and the gate" {
+    var expected = [_]f32{ 0, -1000, -87, -103, -90, 0, -1, -50, 0 };
+    var actual = expected;
+    scalar.softmax(&expected);
+    best.softmax(&actual);
+    try expectClose(&expected, &actual, 1, 1e-6);
+
+    const gate = [_]f32{ 1000, -1000, 88, -88, 100, -100, 0, -0.0 };
+    const up: [8]f32 = @splat(1);
+    var e: [8]f32 = undefined;
+    var a: [8]f32 = undefined;
+    scalar.siluGate(&gate, &up, &e);
+    best.siluGate(&gate, &up, &a);
+    try expectClose(&e, &a, 1000, 1e-6);
+}

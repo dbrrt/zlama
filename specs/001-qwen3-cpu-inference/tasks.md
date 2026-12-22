@@ -106,8 +106,8 @@ FR-017 to FR-021, SC-007, SC-008).
 
 ### Measuring
 
-- [ ] T031 [P] [US3] Implement `src/cli/bench.zig` with the definitions in `research.md` R10 and the options and JSON in `contracts/cli.md`, with tests for the statistics and the JSON fields
-- [ ] T032 [P] [US3] Implement `tools/compare_bench.sh`: alternate zlama and `llama-bench`, sweep thread counts for each, measure peak memory at equal context sizes, record load and power profile, and print the ratios (FR-026)
+- [X] T031 [P] [US3] Implement `src/cli/bench.zig` with the definitions in `research.md` R10 and the options and JSON in `contracts/cli.md`, with tests for the statistics and the JSON fields
+- [X] T032 [P] [US3] Implement `tools/compare_bench.sh`: alternate zlama and `llama-bench`, sweep thread counts for each, measure peak memory at equal context sizes, record load and power profile, and print the ratios (FR-026)
 - [ ] T033 [US3] On an idle machine, record the reference build's baseline and zlama's scalar speed in `specs/001-qwen3-cpu-inference/benchmarks.md`, replacing the provisional values from `research.md` R2 as the target. Needs the user to close other programs
 - [ ] T034 [US3] Profile both programs with `perf` for prompt processing and generation, record where the time goes in `specs/001-qwen3-cpu-inference/benchmarks.md`, and reorder T037 to T042 if the profile suggests it
 

@@ -19,10 +19,15 @@ const usage =
     \\generate:
     \\  -p, --prompt <text>       prompt text
     \\  -f, --file <file>         read the prompt from a file; - means standard input
-    \\  --chat                    send the prompt as a user message in the Qwen3 chat format
+    \\  --chat                    send the prompt as a user message in the model's chat format
     \\  --system <text>           system message; requires --chat
     \\  -n, --max-tokens <n>      stop after this many tokens
     \\  -c, --context <n>         context size in tokens (default: 4096, or the model's limit)
+    \\  --draft-model <file>      smaller model with the same vocabulary that proposes tokens; it changes
+    \\                            only the speed
+    \\  --draft-tokens <n>        most tokens to propose at once (default: 4)
+    \\  --draft-min-probability <percent>
+    \\                            stop proposing below this probability (default: 0)
     \\
     \\bench:
     \\  --prompt-tokens <n>       prompt length (default: 512; 0 skips the test)
@@ -53,6 +58,10 @@ fn run(init: std.process.Init) !args.ExitCode {
         std.debug.print("error: {s}\nRun 'zlama --help' for the options.\n", .{diag.message()});
         return .usage;
     };
+    if (zlama.cpu.missingFeature()) |name| {
+        std.debug.print("error: this program was built for a processor with {s}, which is not available here; build it on this machine\n", .{name});
+        return .failure;
+    }
     switch (command) {
         .help => try print(init.io, usage, .{}),
         .version => try print(init.io, "zlama {s} ({s})\n", .{
@@ -64,17 +73,21 @@ fn run(init: std.process.Init) !args.ExitCode {
             if (diag.message().len > 0) std.debug.print("error: {s}\n", .{diag.message()});
             return code;
         },
-        inline .bench, .verify => |options, name| {
-            const code = try withModel(init, options, &diag, notImplemented);
-            if (code != .success) std.debug.print("error: {s}\n", .{diag.message()});
-            std.debug.print("error: '{t}' is not implemented yet\n", .{name});
-            return .failure;
+        .bench => |options| {
+            const code = try withModel(init, options, &diag, zlama.bench.run);
+            if (diag.message().len > 0) std.debug.print("error: {s}\n", .{diag.message()});
+            return code;
+        },
+        .verify => |options| {
+            if (zlama.verify.modelIsMissing(init.io, options.model)) {
+                std.debug.print("skipped: the model file {f} is missing\n", .{Diagnostic.quoted(options.model)});
+                return .skipped;
+            }
+            const code = try withModel(init, options, &diag, zlama.verify.run);
+            if (diag.message().len > 0) std.debug.print("error: {s}\n", .{diag.message()});
+            return code;
         },
     }
-    return .success;
-}
-
-fn notImplemented(_: std.Io, _: std.mem.Allocator, _: anytype, _: *const zlama.model.Model, _: *Diagnostic) !args.ExitCode {
     return .success;
 }
 
@@ -88,13 +101,16 @@ fn withModel(init: std.process.Init, options: anytype, diag: *Diagnostic, comman
     defer file.close();
     var model = zlama.model.Model.load(init.gpa, file.bytes, diag) catch |err| return modelError(err, diag);
     defer model.deinit();
+    model.is_mapped = true;
 
     const s = model.settings;
     std.debug.print(
         "model: {d} layers, width {d}, {d} heads ({d} key/value), {d} tokens, {d} tensors, {d:.2} GiB\n\n",
         .{ s.layers, s.width, s.heads, s.kv_heads, s.vocabulary, model.file.tensors.count(), zlama.session.gib(model.weightBytes()) },
     );
-    return command(init.io, init.gpa, options, &model, diag) catch |err| switch (err) {
+    // Not every command can fail in all the ways that are handled here.
+    const result: anyerror!args.ExitCode = command(init.io, init.gpa, options, &model, diag);
+    return result catch |err| switch (err) {
         error.MalformedModel, error.UnsupportedModel, error.OutOfMemory => |e| modelError(e, diag),
         else => return err,
     };

@@ -9,6 +9,7 @@ pub const Format = enum {
     f16,
     q8_0,
     q4_k,
+    q5_k,
     q6_k,
 
     /// Translates the format number used in GGUF files. Null means zlama does not know it.
@@ -18,6 +19,7 @@ pub const Format = enum {
             1 => .f16,
             8 => .q8_0,
             12 => .q4_k,
+            13 => .q5_k,
             14 => .q6_k,
             else => null,
         };
@@ -29,6 +31,7 @@ pub const Format = enum {
             .f16 => "F16",
             .q8_0 => "Q8_0",
             .q4_k => "Q4_K",
+            .q5_k => "Q5_K",
             .q6_k => "Q6_K",
         };
     }
@@ -38,18 +41,37 @@ pub const Format = enum {
         return switch (format) {
             .f32, .f16 => 1,
             .q8_0 => 32,
-            .q4_k, .q6_k => 256,
+            .q4_k, .q5_k, .q6_k => 256,
         };
     }
 
     /// Number of bytes in one block.
     pub fn blockBytes(format: Format) usize {
         return switch (format) {
-            .f32 => @sizeOf(f32),
-            .f16 => @sizeOf(f16),
-            .q8_0 => @sizeOf(Q8_0),
-            .q4_k => @sizeOf(Q4K),
-            .q6_k => @sizeOf(Q6K),
+            inline else => |f| @sizeOf(f.Block()),
+        };
+    }
+
+    pub const InputForm = enum { floats, q8k, q8_0 };
+
+    /// The form of input that products with a matrix of this format use.
+    pub fn inputForm(format: Format) InputForm {
+        return switch (format) {
+            .f32, .f16 => .floats,
+            .q8_0 => .q8_0,
+            .q4_k, .q5_k, .q6_k => .q8k,
+        };
+    }
+
+    /// The type of one block.
+    pub fn Block(comptime format: Format) type {
+        return switch (format) {
+            .f32 => f32,
+            .f16 => f16,
+            .q8_0 => Q8_0,
+            .q4_k => Q4K,
+            .q5_k => Q5K,
+            .q6_k => Q6K,
         };
     }
 };
@@ -73,17 +95,14 @@ pub const Q4K = extern struct {
     /// Each run of 32 bytes holds one group in its low halves and the next in its high halves.
     q: [128]u8,
 
-    pub const ScaleMin = struct { scale: u6, min: u6 };
-
     pub fn scaleMin(b: *const Q4K, group: u3) ScaleMin {
-        const s = &b.scales;
-        const g: usize = group;
-        if (g < 4) return .{ .scale = @truncate(s[g]), .min = @truncate(s[g + 4]) };
-        // The top two bits of bytes 0-7 complete the 4-bit parts in bytes 8-11.
-        return .{
-            .scale = @intCast((s[g + 4] & 15) | (s[g - 4] >> 6 << 4)),
-            .min = @intCast((s[g + 4] >> 4) | (s[g] >> 6 << 4)),
-        };
+        return readScaleMin(&b.scales, group);
+    }
+
+    /// The stored 4-bit value of one column.
+    pub fn value(b: *const Q4K, column: usize) u8 {
+        const byte = b.q[column / 64 * 32 + column % 32];
+        return if (column % 64 < 32) byte & 15 else byte >> 4;
     }
 
     pub fn decode(b: *const Q4K, out: *[256]f32) void {
@@ -100,6 +119,49 @@ pub const Q4K = extern struct {
     }
 };
 
+/// 256 values in 8 groups of 32: value = d * scale * q - dmin * min, with 5-bit q.
+pub const Q5K = extern struct {
+    d: f16,
+    dmin: f16,
+    /// Like in `Q4K`.
+    scales: [12]u8,
+    /// The top bit of each value. Bit g of byte i belongs to value i of group g.
+    high: [32]u8,
+    /// The lower 4 bits, in the order of `Q4K.q`.
+    low: [128]u8,
+
+    pub fn scaleMin(b: *const Q5K, group: u3) ScaleMin {
+        return readScaleMin(&b.scales, group);
+    }
+
+    /// The stored 5-bit value of one column.
+    pub fn value(b: *const Q5K, column: usize) u8 {
+        const byte = b.low[column / 64 * 32 + column % 32];
+        const low = if (column % 64 < 32) byte & 15 else byte >> 4;
+        return low | (b.high[column % 32] >> @intCast(column / 32) & 1) << 4;
+    }
+
+    pub fn decode(b: *const Q5K, out: *[256]f32) void {
+        for (out, 0..) |*o, column| {
+            const sm = b.scaleMin(@intCast(column / 32));
+            const scale = @as(f32, b.d) * @as(f32, sm.scale);
+            o.* = scale * @as(f32, b.value(column)) - @as(f32, b.dmin) * @as(f32, sm.min);
+        }
+    }
+};
+
+pub const ScaleMin = struct { scale: u6, min: u6 };
+
+fn readScaleMin(s: *const [12]u8, group: u3) ScaleMin {
+    const g: usize = group;
+    if (g < 4) return .{ .scale = @truncate(s[g]), .min = @truncate(s[g + 4]) };
+    // The top two bits of bytes 0-7 complete the 4-bit parts in bytes 8-11.
+    return .{
+        .scale = @intCast((s[g + 4] & 15) | (s[g - 4] >> 6 << 4)),
+        .min = @intCast((s[g + 4] >> 4) | (s[g] >> 6 << 4)),
+    };
+}
+
 /// 256 values in 16 groups of 16: value = d * scale * (q - 32), with 6-bit q.
 pub const Q6K = extern struct {
     /// Lower 4 bits of each value.
@@ -108,6 +170,13 @@ pub const Q6K = extern struct {
     high: [64]u8,
     scales: [16]i8,
     d: f16,
+
+    /// The value q - 32 of one column.
+    pub fn value(b: *const Q6K, column: usize) i32 {
+        var all: [256]i32 = undefined;
+        b.unpack(&all);
+        return all[column];
+    }
 
     /// The values q - 32.
     pub fn unpack(b: *const Q6K, out: *[256]i32) void {
@@ -137,6 +206,7 @@ pub const Q6K = extern struct {
 comptime {
     std.debug.assert(@sizeOf(Q8_0) == 34);
     std.debug.assert(@sizeOf(Q4K) == 144);
+    std.debug.assert(@sizeOf(Q5K) == 176);
     std.debug.assert(@sizeOf(Q6K) == 210);
 }
 
@@ -163,8 +233,8 @@ test "Q4_K scales, minimums and value order" {
     b.q[3] = 0xA0; // group 1, value 3: q = 10
     b.q[96 + 31] = 0x07; // group 6, value 31: q = 7
 
-    try std.testing.expectEqual(Q4K.ScaleMin{ .scale = 63, .min = 2 }, b.scaleMin(1));
-    try std.testing.expectEqual(Q4K.ScaleMin{ .scale = 37, .min = 28 }, b.scaleMin(6));
+    try std.testing.expectEqual(ScaleMin{ .scale = 63, .min = 2 }, b.scaleMin(1));
+    try std.testing.expectEqual(ScaleMin{ .scale = 37, .min = 28 }, b.scaleMin(6));
 
     var out: [256]f32 = undefined;
     b.decode(&out);
@@ -172,6 +242,20 @@ test "Q4_K scales, minimums and value order" {
     try std.testing.expectEqual(63 * 10 - 1, out[32 + 3]);
     try std.testing.expectEqual(-1, out[32 + 4]);
     try std.testing.expectEqual(37 * 7 - 14, out[6 * 32 + 31]);
+}
+
+test "Q5_K value order" {
+    var b: Q5K = .{ .d = 2, .dmin = 0.5, .scales = @splat(0), .high = @splat(0), .low = @splat(0) };
+    // Group 3: scale 5, min 6.
+    b.scales[3] = 5;
+    b.scales[7] = 6;
+    b.low[32 + 9] = 0xA0; // group 3, value 9: lower bits 10
+    b.high[9] = 1 << 3;
+    var out: [256]f32 = undefined;
+    b.decode(&out);
+    try std.testing.expectEqual(2 * 5 * 26 - 3, out[3 * 32 + 9]);
+    try std.testing.expectEqual(-3, out[3 * 32 + 10]);
+    try std.testing.expectEqual(0, out[2 * 32 + 9]);
 }
 
 test "Q6_K value order" {
