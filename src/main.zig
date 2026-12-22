@@ -83,7 +83,7 @@ fn run(init: std.process.Init) !args.ExitCode {
     return .success;
 }
 
-fn notImplemented(_: std.Io, _: std.mem.Allocator, _: anytype, _: *const zlama.model.Model, _: *Diagnostic) !args.ExitCode {
+fn notImplemented(_: std.Io, _: std.mem.Allocator, _: anytype, _: *zlama.model.Model, _: *Diagnostic) !args.ExitCode {
     return .success;
 }
 
@@ -97,6 +97,7 @@ fn withModel(init: std.process.Init, options: anytype, diag: *Diagnostic, comman
     defer file.close();
     var model = zlama.model.Model.load(init.gpa, file.bytes, diag) catch |err| return modelError(err, diag);
     defer model.deinit();
+    model.is_mapped = true;
 
     const s = model.settings;
     std.debug.print(

@@ -2,12 +2,19 @@
 // specs/001-qwen3-cpu-inference/contracts/reference-data.md.
 //
 //   dump <model> <prompts.jsonl> <header json> <threads> <output tokens> [<id,id,...>]
+//
+// If a prompt already has output tokens, they are followed instead of the tool's own choices. This
+// shows how much llama.cpp differs from itself when it calculates in another way:
+//   DUMP_PLAIN=1  does not repack the weights
+//   DUMP_FLASH=1  uses the combined attention operation
+//   DUMP_BATCH=n  processes prompts in batches of n tokens instead of 512
 
 #include "llama.h"
 #include "nlohmann/json.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <numeric>
 #include <sstream>
@@ -17,7 +24,7 @@
 using json = nlohmann::ordered_json;
 
 static const int top_k = 16;
-static const int batch_size = 512;
+static int batch_size = 512;
 
 [[noreturn]] static void fail(const std::string & message) {
     fprintf(stderr, "error: %s\n", message.c_str());
@@ -35,9 +42,13 @@ int main(int argc, char ** argv) {
     llama_log_set([](ggml_log_level level, const char * text, void *) {
         if (level == GGML_LOG_LEVEL_ERROR) fputs(text, stderr);
     }, nullptr);
+    const bool plain = getenv("DUMP_PLAIN");
+    const bool flash = getenv("DUMP_FLASH");
+    if (getenv("DUMP_BATCH")) batch_size = std::stoi(getenv("DUMP_BATCH"));
     llama_backend_init();
     llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = 0;
+    model_params.use_extra_bufts = !plain;
     llama_model * model = llama_model_load_from_file(argv[1], model_params);
     if (!model) fail("cannot load the model");
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -56,6 +67,7 @@ int main(int argc, char ** argv) {
     while (std::getline(prompts, line)) {
         if (line.empty()) continue;
         json entry = json::parse(line);
+        if (!entry.contains("id")) continue; // the header of a reference file
         const std::string id = entry["id"];
         if (!only.empty() && only.find("," + id + ",") == std::string::npos) continue;
         const std::string text = entry["text"];
@@ -68,13 +80,13 @@ int main(int argc, char ** argv) {
 
         // A new context for each prompt, so that nothing carries over.
         llama_context_params params = llama_context_default_params();
-        params.n_ctx = count + max_output;
+        params.n_ctx = count + std::max<int>(max_output, entry.contains("output_tokens") ? entry["output_tokens"].size() : 0);
         params.n_batch = batch_size;
         params.n_ubatch = batch_size;
         params.n_threads = threads;
         params.n_threads_batch = threads;
-        // zlama computes attention in the plain way, so the reference must not use another one.
-        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        // By default, attention is calculated in the same steps as in zlama.
+        params.flash_attn_type = flash ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
         llama_context * ctx = llama_init_from_model(model, params);
         if (!ctx) fail("cannot create a context");
         llama_batch_ext * batch = llama_batch_ext_init(ctx);
@@ -94,10 +106,13 @@ int main(int argc, char ** argv) {
             process(tokens.data() + at, std::min(batch_size, count - at));
         }
 
+        std::vector<llama_token> given;
+        if (entry.contains("output_tokens")) given = entry["output_tokens"].get<std::vector<llama_token>>();
+        const int positions = given.empty() ? max_output : given.size();
         json output = json::array();
         json top = json::array();
         std::vector<int> order(vocab_size);
-        for (int i = 0; i < max_output; i++) {
+        for (int i = 0; i < positions; i++) {
             const float * scores = llama_get_logits_ith(ctx, -1);
             std::iota(order.begin(), order.end(), 0);
             std::partial_sort(order.begin(), order.begin() + top_k, order.end(), [&](int a, int b) {
@@ -110,10 +125,10 @@ int main(int argc, char ** argv) {
                 best.push_back({ order[k], std::stod(number) });
             }
             top.push_back(best);
-            const llama_token next = order[0];
+            const llama_token next = given.empty() ? order[0] : given[i];
             output.push_back(next);
             if (llama_vocab_is_eog(vocab, next)) break;
-            if (i + 1 < max_output) process(&next, 1);
+            if (i + 1 < positions) process(&next, 1);
         }
 
         entry["prompt_tokens"] = tokens;

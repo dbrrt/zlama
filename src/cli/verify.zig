@@ -4,8 +4,8 @@
 const std = @import("std");
 const args = @import("args.zig");
 const Diagnostic = @import("../Diagnostic.zig");
-const Kernels = @import("../kernels/kernels.zig").Kernels;
 const Model = @import("../model.zig").Model;
+const runtime = @import("../runtime.zig");
 const session = @import("../session.zig");
 const tokenizer = @import("../tokenizer.zig");
 const Token = tokenizer.Token;
@@ -76,7 +76,7 @@ pub fn run(
     io: std.Io,
     gpa: std.mem.Allocator,
     options: args.Verify,
-    model: *const Model,
+    model: *Model,
     diag: *Diagnostic,
 ) !args.ExitCode {
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -94,6 +94,16 @@ pub fn run(
     var vocabulary: tokenizer.Tokenizer = try .init(gpa, &model.file, diag);
     defer vocabulary.deinit();
 
+    var engine = runtime.Runtime.init(io, gpa, model, .{
+        .threads = options.threads,
+        .threads_batch = options.threads_batch,
+        .scalar = options.scalar,
+    }, diag) catch |err| return switch (err) {
+        error.TooManyThreads => .usage,
+        error.OutOfMemory => .out_of_memory,
+    };
+    defer engine.deinit();
+
     var buffer: [4096]u8 = undefined;
     var file_writer = std.Io.File.stdout().writer(io, &buffer);
     const out = &file_writer.interface;
@@ -101,9 +111,9 @@ pub fn run(
     var total: Totals = .{};
     for (reference.prompts) |prompt| {
         if (options.only) |only| if (!isListed(only, prompt.id)) continue;
-        var s = session.Session.init(gpa, model, &Kernels.scalar, .{
-            .context = @intCast(prompt.prompt_tokens.len + prompt.output_tokens.len),
-        }, diag) catch |err| return switch (err) {
+        var session_options: session.Options = .on(&engine);
+        session_options.context = @intCast(prompt.prompt_tokens.len + prompt.output_tokens.len);
+        var s = session.Session.init(gpa, model, engine.kernels, session_options, diag) catch |err| return switch (err) {
             error.ContextTooLarge => .failure,
             error.OutOfMemory => .out_of_memory,
         };

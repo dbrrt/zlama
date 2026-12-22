@@ -200,9 +200,19 @@ pub const Matrix = struct {
     rows: u32,
     cols: u32,
     data: []const u8,
+    /// The rows in groups of 8, arranged by `pack.zig`. Rows after the last full group are only in
+    /// `data`. Null if the matrix has not been packed.
+    groups: ?[]align(32) const u8 = null,
 
     pub fn rowBytes(m: Matrix) usize {
         return m.data.len / m.rows;
+    }
+
+    /// One row as stored in the file.
+    pub fn blocks(m: Matrix, comptime T: type, row: usize) []const T {
+        const size = m.rowBytes();
+        // Model loading has checked the alignment.
+        return @alignCast(std.mem.bytesAsSlice(T, m.data[row * size ..][0..size]));
     }
 };
 
@@ -224,7 +234,7 @@ pub const Layer = struct {
 /// A loaded model. It refers to the file's bytes, which must stay mapped.
 pub const Model = struct {
     settings: Settings,
-    layers: []const Layer,
+    layers: []Layer,
     token_embd: Matrix,
     output_norm: []const f32,
     /// The same as `token_embd` in models that reuse the embedding for output.
@@ -232,6 +242,9 @@ pub const Model = struct {
     ties_output: bool,
     /// Kept for the tokeniser's metadata.
     file: gguf.Gguf,
+    /// Set this only if the file's bytes are a `gguf.MappedFile`. Its pages can then be given back to
+    /// the system, which reads them again when needed. Ordinary memory would lose its contents.
+    is_mapped: bool = false,
 
     pub fn load(gpa: std.mem.Allocator, bytes: []const u8, diag: *Diagnostic) LoadError!Model {
         var file: gguf.Gguf = try .parse(gpa, bytes, diag);

@@ -3,6 +3,7 @@
 #
 #   tools/reference/generate.sh <model.gguf> <output.jsonl> [prompts.jsonl]
 #
+# DUMP_PLAIN, DUMP_FLASH and DUMP_BATCH change how llama.cpp calculates; see dump.cpp.
 # Environment: THREADS (default 6), OUTPUT_TOKENS (default 128), ONLY (prompt ids, comma-separated),
 # TOLERANCE (near_tie_tolerance, default 0; see tests/reference/README.md).
 set -euo pipefail

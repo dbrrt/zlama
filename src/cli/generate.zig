@@ -4,8 +4,8 @@ const std = @import("std");
 const args = @import("args.zig");
 const chat = @import("../chat.zig");
 const Diagnostic = @import("../Diagnostic.zig");
-const Kernels = @import("../kernels/kernels.zig").Kernels;
 const Model = @import("../model.zig").Model;
+const runtime = @import("../runtime.zig");
 const session = @import("../session.zig");
 const tokenizer = @import("../tokenizer.zig");
 const Token = tokenizer.Token;
@@ -33,7 +33,7 @@ pub fn run(
     io: std.Io,
     gpa: std.mem.Allocator,
     options: args.Generate,
-    model: *const Model,
+    model: *Model,
     diag: *Diagnostic,
 ) !args.ExitCode {
     var vocabulary: tokenizer.Tokenizer = try .init(gpa, &model.file, diag);
@@ -54,15 +54,24 @@ pub fn run(
         try vocabulary.encode(gpa, text, .recognise, &prompt);
     }
 
-    const required = session.Session.requiredBytes(model, options.context);
-    if (availableMemory(io)) |available| {
+    var engine = runtime.Runtime.init(io, gpa, model, .{
+        .threads = options.threads,
+        .threads_batch = options.threads_batch,
+        .scalar = options.scalar,
+    }, diag) catch |err| return switch (err) {
+        error.TooManyThreads => .usage,
+        error.OutOfMemory => .out_of_memory,
+    };
+    defer engine.deinit();
+    var session_options: session.Options = .on(&engine);
+    session_options.context = options.context;
+    session_options.cancel = &interrupted;
+    const required = session.Session.requiredBytes(model, session_options);
+    if (runtime.availableMemory(io)) |available| {
         if (required > available and (options.context orelse 0) <= model.settings.context_limit)
             return diag.fail(args.ExitCode.out_of_memory, "this needs {d:.2} GiB of memory but only {d:.2} GiB is available; try a smaller --context", .{ session.gib(required), session.gib(available) });
     }
-    var s = session.Session.init(gpa, model, &Kernels.scalar, .{
-        .context = options.context,
-        .cancel = &interrupted,
-    }, diag) catch |err| return switch (err) {
+    var s = session.Session.init(gpa, model, engine.kernels, session_options, diag) catch |err| return switch (err) {
         error.ContextTooLarge => .usage,
         error.OutOfMemory => .out_of_memory,
     };
@@ -137,15 +146,4 @@ fn readPrompt(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
     var buffer: [4096]u8 = undefined;
     var reader = std.Io.File.stdin().reader(io, &buffer);
     return reader.interface.allocRemaining(gpa, .limited(max_prompt_bytes));
-}
-
-/// The memory that Linux can provide without swapping, or null if it does not say.
-fn availableMemory(io: std.Io) ?u64 {
-    var buffer: [4096]u8 = undefined;
-    const info = std.Io.Dir.cwd().readFile(io, "/proc/meminfo", &buffer) catch return null;
-    const label = "MemAvailable:";
-    const at = std.mem.indexOf(u8, info, label) orelse return null;
-    var words = std.mem.tokenizeAny(u8, info[at + label.len ..], " \n");
-    const kib = std.fmt.parseInt(u64, words.next() orelse return null, 10) catch return null;
-    return kib * 1024;
 }

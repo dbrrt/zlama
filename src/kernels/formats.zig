@@ -86,6 +86,12 @@ pub const Q4K = extern struct {
         };
     }
 
+    /// The stored 4-bit value of one column.
+    pub fn value(b: *const Q4K, column: usize) u8 {
+        const byte = b.q[column / 64 * 32 + column % 32];
+        return if (column % 64 < 32) byte & 15 else byte >> 4;
+    }
+
     pub fn decode(b: *const Q4K, out: *[256]f32) void {
         for (0..8) |g| {
             const sm = b.scaleMin(@intCast(g));
@@ -108,6 +114,13 @@ pub const Q6K = extern struct {
     high: [64]u8,
     scales: [16]i8,
     d: f16,
+
+    /// The value q - 32 of one column.
+    pub fn value(b: *const Q6K, column: usize) i32 {
+        var all: [256]i32 = undefined;
+        b.unpack(&all);
+        return all[column];
+    }
 
     /// The values q - 32.
     pub fn unpack(b: *const Q6K, out: *[256]i32) void {

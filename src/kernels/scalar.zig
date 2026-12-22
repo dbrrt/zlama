@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const formats = @import("formats.zig");
+const pack = @import("../pack.zig");
 const PositionScaling = @import("../model.zig").PositionScaling;
 
 /// 256 activation values as 8-bit integers: value = d * q.
@@ -88,15 +89,63 @@ pub fn dotF32(a: []const f32, b: []const f32) f32 {
     return @floatCast(sum);
 }
 
-pub fn dotF16(a: []const f16, b: []const f16) f32 {
-    var sum: f64 = 0;
-    for (a, b) |x, y| sum += @as(f64, @as(f32, x) * @as(f32, y));
-    return @floatCast(sum);
+/// The product of 8 packed rows with each of `rows` activation rows, which lie one after another in
+/// `x`. The 8 results for activation row i go to `out[i * stride]` and the places after it.
+pub fn packedQ4K(blocks: []const pack.Q4Kx8, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void {
+    packedWithMinimums(pack.Q4Kx8, blocks, x, rows, out, stride);
 }
 
-/// out += scale * x
-pub fn addScaledF16(out: []f32, x: []const f16, scale: f32) void {
-    for (out, x) |*o, v| o.* += scale * @as(f32, v);
+fn packedWithMinimums(comptime P: type, blocks: []const P, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void {
+    for (0..rows) |i| for (0..pack.rows_per_group) |r| {
+        var total: f32 = 0;
+        for (blocks, x[i * blocks.len ..][0..blocks.len]) |*w, *a| {
+            var sum: i32 = 0;
+            var min_sum: i32 = 0;
+            for (0..8) |g| {
+                var group: i32 = 0;
+                for (g * 32..(g + 1) * 32) |column| group += w.value(r, column) * a.q[column];
+                sum += @as(i32, w.scales[g][r]) * group;
+                min_sum += @as(i32, w.mins[g / 2][r][g % 2]) * (@as(i32, a.sums[2 * g]) + a.sums[2 * g + 1]);
+            }
+            total += a.d * @as(f32, w.d[r]) * @as(f32, @floatFromInt(sum));
+            total -= a.d * @as(f32, w.dmin[r]) * @as(f32, @floatFromInt(min_sum));
+        }
+        out[i * stride + r] = total;
+    };
+}
+
+/// Like `packedQ4K`.
+pub fn packedQ6K(blocks: []const pack.Q6Kx8, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void {
+    for (0..rows) |i| for (0..pack.rows_per_group) |r| {
+        var total: f32 = 0;
+        for (blocks, x[i * blocks.len ..][0..blocks.len]) |*w, *a| {
+            var sum: i32 = 0;
+            for (0..16) |g| {
+                var group: i32 = 0;
+                for (g * 16..(g + 1) * 16) |column| group += w.value(r, column) * a.q[column];
+                sum += @as(i32, w.scales[g][r]) * group;
+            }
+            total += a.d * @as(f32, w.d[r]) * @as(f32, @floatFromInt(sum));
+        }
+        out[i * stride + r] = total;
+    };
+}
+
+/// out[i] = scale * (key i . query). The keys lie one after another.
+pub fn dotKeys(keys: []const f16, query: []const f32, scale: f32, out: []f32) void {
+    for (out, 0..) |*o, i| {
+        var sum: f64 = 0;
+        for (keys[i * query.len ..][0..query.len], query) |k, q| sum += @as(f64, @as(f32, k) * q);
+        o.* = scale * @as(f32, @floatCast(sum));
+    }
+}
+
+/// out = the sum of weight i * value i. The values lie one after another.
+pub fn mixValues(values: []const f16, weights: []const f32, out: []f32) void {
+    @memset(out, 0);
+    for (weights, 0..) |w, i| {
+        for (out, values[i * out.len ..][0..out.len]) |*o, v| o.* += w * @as(f32, v);
+    }
 }
 
 pub fn toF16(x: []const f32, out: []f16) void {
@@ -250,10 +299,11 @@ test "quantised products equal products of the decoded values" {
 
 test "small products" {
     try expectEqual(1 * 4 + 2 * 5 - 3 * 6, dotF32(&.{ 1, 2, 3 }, &.{ 4, 5, -6 }));
-    try expectEqual(0.5 * 4 + 2 * 0.25, dotF16(&.{ 0.5, 2 }, &.{ 4, 0.25 }));
-    var out = [_]f32{ 1, 1 };
-    addScaledF16(&out, &.{ 2, -4 }, 0.5);
-    try expectEqual([_]f32{ 2, -1 }, out);
+    var out: [2]f32 = undefined;
+    dotKeys(&.{ 0.5, 2, 1, -1 }, &.{ 4, 0.25 }, 2, &out);
+    try expectEqual([_]f32{ 5, 7.5 }, out);
+    mixValues(&.{ 2, -4, 1, 1 }, &.{ 0.5, 3 }, &out);
+    try expectEqual([_]f32{ 4, 1 }, out);
 }
 
 test "norm" {
