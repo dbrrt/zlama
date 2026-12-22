@@ -745,7 +745,7 @@ test "Q6_K kernels against the scalar decoding" {
         defer gpa.free(exact);
         for (0..rows) |row| decodeRow(m, row, exact[row * cols ..][0..cols]);
 
-        for ([_]c_int{ 1, 3, q6k.max_direct, q6k.max_direct + 1 }) |n| for ([_]Precision{ .f16, .f32 }) |precision| {
+        for ([_]c_int{ 1, 3, q6k.max_direct, q6k.max_direct + 1, 70 }) |n| for ([_]Precision{ .f16, .f32 }) |precision| {
             const count: usize = @intCast(n);
             // Small whole numbers are exact in F16.
             const x = try gpa.alloc(f32, count * cols);

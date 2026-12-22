@@ -53,7 +53,8 @@ const Unsigned = struct {
     }
 };
 
-/// Up to this many vectors are multiplied directly. For more, unpacking the matrix once is faster.
+/// Up to this many vectors are multiplied directly. For more, unpacking the matrix once is faster. Measured
+/// on an M4 Pro, see specs/006-mlx-backend/plan.md.
 pub const max_direct = 8;
 
 const header =
