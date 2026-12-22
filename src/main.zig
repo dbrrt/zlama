@@ -23,6 +23,11 @@ const usage =
     \\  --system <text>           system message; requires --chat
     \\  -n, --max-tokens <n>      stop after this many tokens
     \\  -c, --context <n>         context size in tokens (default: 4096, or the model's limit)
+    \\  --draft-model <file>      smaller model with the same vocabulary that proposes tokens; it changes
+    \\                            only the speed
+    \\  --draft-tokens <n>        most tokens to propose at once (default: 4)
+    \\  --draft-min-probability <percent>
+    \\                            stop proposing below this probability (default: 0)
     \\
     \\bench:
     \\  --prompt-tokens <n>       prompt length (default: 512; 0 skips the test)

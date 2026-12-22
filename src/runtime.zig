@@ -23,8 +23,11 @@ pub const Runtime = struct {
     pool: *threads.Pool,
     threads: usize,
     threads_batch: usize,
-    /// Holds the packed weights that the model refers to. Empty if there are none.
-    memory: []align(page) u8,
+    /// Hold the packed weights that the models refer to. Empty if there are none.
+    memory: [max_models][]align(page) u8 = @splat(&.{}),
+
+    /// A model and its draft model.
+    const max_models = 2;
 
     pub const Error = error{ TooManyThreads, OutOfMemory };
 
@@ -36,18 +39,25 @@ pub const Runtime = struct {
         const pool = threads.Pool.init(gpa, &topology, @max(generation, batch)) catch
             return diag.fail(error.OutOfMemory, "cannot start {d} threads", .{@max(generation, batch)});
         errdefer pool.deinit();
-        return .{
-            .kernels = kernels,
-            .pool = pool,
-            .threads = generation,
-            .threads_batch = batch,
-            .memory = if (kernels.use_packed) try packModel(io, model, pool, diag) else &.{},
+        var r: Runtime = .{ .kernels = kernels, .pool = pool, .threads = generation, .threads_batch = batch };
+        try r.add(io, model, diag);
+        return r;
+    }
+
+    /// Packs the weights of another model, which must not outlive `r` either.
+    pub fn add(r: *Runtime, io: std.Io, model: *Model, diag: *Diagnostic) error{OutOfMemory}!void {
+        if (!r.kernels.use_packed) return;
+        const memory = try packModel(io, model, r.pool, diag);
+        for (&r.memory) |*m| if (m.len == 0) {
+            m.* = memory;
+            return;
         };
+        unreachable;
     }
 
     pub fn deinit(r: *Runtime) void {
         r.pool.deinit();
-        if (r.memory.len > 0) std.posix.munmap(r.memory);
+        for (r.memory) |memory| if (memory.len > 0) std.posix.munmap(memory);
         r.* = undefined;
     }
 };

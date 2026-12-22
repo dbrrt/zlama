@@ -1,0 +1,145 @@
+//! Generation, with an optional smaller model that proposes tokens.
+//!
+//! The large model checks several proposed tokens in one pass over its weights, which costs little
+//! more than a pass for one token. Only tokens that the large model would have chosen itself are kept,
+//! and its scores do not depend on how tokens are divided into batches. So the output is the same as
+//! without the small model.
+
+const std = @import("std");
+const Diagnostic = @import("Diagnostic.zig");
+const Model = @import("model.zig").Model;
+const session = @import("session.zig");
+const Session = session.Session;
+const Token = @import("tokenizer.zig").Token;
+
+pub const max_proposals = 32;
+
+pub const Generator = struct {
+    target: *Session,
+    draft: ?Draft,
+    /// All tokens so far. The last one has not been processed by the target.
+    history: []Token,
+    len: usize = 0,
+    proposed: usize = 0,
+    accepted: usize = 0,
+
+    pub const Draft = struct {
+        session: *Session,
+        /// The largest number of tokens to propose at once. The target needs one more score row.
+        proposals: u32,
+        /// Stop proposing after a token to which the draft model gives a smaller probability.
+        min_probability: f32,
+    };
+
+    /// `history` needs one more place than the context has.
+    pub fn init(target: *Session, draft: ?Draft, history: []Token) Generator {
+        std.debug.assert(history.len > target.context);
+        if (draft) |d| std.debug.assert(d.proposals <= max_proposals and
+            d.proposals < target.score_rows and d.session.context >= target.context);
+        return .{ .target = target, .draft = draft, .history = history };
+    }
+
+    /// Processes the prompt and returns the first new token.
+    pub fn start(g: *Generator, prompt: []const Token) error{Interrupted}!Token {
+        std.debug.assert(g.len == 0);
+        @memcpy(g.history[0..prompt.len], prompt);
+        g.len = prompt.len;
+        if (g.draft) |d| _ = try d.session.process(prompt);
+        g.append(session.greedy(try g.target.process(prompt)));
+        return g.history[g.len - 1];
+    }
+
+    /// Whether the context has no room for the last token, so `next` must not be called.
+    pub fn isFull(g: *const Generator) bool {
+        return g.target.position == g.target.context;
+    }
+
+    /// Returns the tokens that follow, at least one. They are valid until the next call.
+    pub fn next(g: *Generator) error{Interrupted}![]const Token {
+        const begin = g.len;
+        std.debug.assert(g.target.position + 1 == begin);
+        const count = if (g.draft) |d| try g.propose(d) else 0;
+        const vocabulary = g.target.model.settings.vocabulary;
+        // The proposals already follow the last token in `history`.
+        const scores = if (count == 0)
+            try g.target.process(g.history[begin - 1 ..][0..1])
+        else
+            try g.target.processAll(g.history[begin - 1 ..][0 .. count + 1]);
+
+        var kept: usize = 0;
+        const last = while (true) : (kept += 1) {
+            const own = session.greedy(scores[kept * vocabulary ..][0..vocabulary]);
+            if (kept == count or own != g.history[begin + kept]) break own;
+        };
+        g.len = begin + kept;
+        g.append(last);
+        g.proposed += count;
+        g.accepted += kept;
+        // Forgetting tokens only needs a lower position. The cache is overwritten later.
+        g.target.position = @intCast(g.len - 1);
+        if (g.draft) |d| d.session.position = @min(d.session.position, g.target.position);
+        return g.history[begin..g.len];
+    }
+
+    fn append(g: *Generator, token: Token) void {
+        g.history[g.len] = token;
+        g.len += 1;
+    }
+
+    /// Writes proposals behind the tokens in `history`, and returns their number.
+    fn propose(g: *Generator, d: Draft) error{Interrupted}!usize {
+        const room = g.target.context - g.target.position - 1;
+        const limit = @min(d.proposals, room);
+        var count: usize = 0;
+        while (count < limit) : (count += 1) {
+            const end = g.len + count;
+            const scores = try d.session.process(g.history[d.session.position..end]);
+            const token = session.greedy(scores);
+            if (d.min_probability > 0 and probability(scores, token) < d.min_probability) break;
+            g.history[end] = token;
+        }
+        return count;
+    }
+};
+
+/// The softmax of `scores` at `token`, which has the highest score.
+fn probability(scores: []const f32, token: Token) f32 {
+    const V = @Vector(8, f32);
+    const highest = scores[token];
+    var sums: V = @splat(0);
+    var i: usize = 0;
+    while (i + 8 <= scores.len) : (i += 8) {
+        const distance = @as(V, scores[i..][0..8].*) - @as(V, @splat(highest));
+        // Most scores are far below the highest one and add nothing.
+        if (@reduce(.Max, distance) > -20) sums += @exp(distance);
+    }
+    var sum = @reduce(.Add, sums);
+    for (scores[i..]) |score| sum += @exp(score - highest);
+    return 1 / sum;
+}
+
+/// Checks that every token means the same in both models.
+pub fn checkVocabularies(target: *const Model, draft: *const Model, diag: *Diagnostic) error{Incompatible}!void {
+    const t = &target.file.metadata;
+    const d = &draft.file.metadata;
+    if (target.settings.vocabulary != draft.settings.vocabulary)
+        return diag.fail(error.Incompatible, "the draft model has {d} tokens and the model has {d}; both need the same vocabulary", .{ draft.settings.vocabulary, target.settings.vocabulary });
+    // Model loading has checked that these are lists of strings.
+    var ours = t.get("tokenizer.ggml.tokens").?.array.strings();
+    var theirs = d.get("tokenizer.ggml.tokens").?.array.strings();
+    var index: usize = 0;
+    while (ours.next()) |text| : (index += 1) {
+        const other = theirs.next().?;
+        if (!std.mem.eql(u8, text, other))
+            return diag.fail(error.Incompatible, "token {d} is {f} in the draft model and {f} in the model; both need the same vocabulary", .{ index, Diagnostic.quoted(other), Diagnostic.quoted(text) });
+    }
+}
+
+test "probability of the best token" {
+    var scores: [19]f32 = @splat(-100);
+    scores[3] = 2;
+    scores[17] = 2;
+    try std.testing.expectApproxEqAbs(0.5, probability(&scores, 3), 1e-6);
+    scores[17] = 2 - @log(3.0);
+    try std.testing.expectApproxEqAbs(0.75, probability(&scores, 3), 1e-6);
+}
