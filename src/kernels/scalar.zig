@@ -209,14 +209,10 @@ pub fn rotaryAngles(position: u32, base: f32, scaling: ?PositionScaling, cos: []
     // Repeated multiplication rounds the same way as the reference.
     var angle: f32 = @floatFromInt(position);
     if (scaling) |y| {
-        const low = @max(0, @floor(rampEdge(y, y.beta_fast, size, base)));
-        const high = @min(size - 1, @ceil(rampEdge(y, y.beta_slow, size, base)));
+        const ramp: Ramp = .init(y, size, base);
         const magnitude = yarnMagnitude(y);
         for (cos, sin, 0..) |*c, *s, i| {
-            const distance = (@as(f32, @floatFromInt(i)) - low) / @max(0.001, high - low);
-            const unscaled = 1 - std.math.clamp(distance, 0, 1);
-            const slowed = 1 / y.factor * angle;
-            const mixed = slowed * (1 - unscaled) + angle * unscaled;
+            const mixed = ramp.mix(y, i, angle);
             c.* = @cos(mixed) * magnitude;
             s.* = @sin(mixed) * magnitude;
             angle *= step;
@@ -228,6 +224,36 @@ pub fn rotaryAngles(position: u32, base: f32, scaling: ?PositionScaling, cos: []
     }
 }
 
+/// The angle between neighbouring positions for each pair of values, with position scaling.
+pub fn rotarySteps(base: f32, y: PositionScaling, out: []f32) void {
+    const size: f32 = @floatFromInt(2 * out.len);
+    const ramp: Ramp = .init(y, size, base);
+    for (out, 0..) |*o, i| {
+        const angle = std.math.pow(f32, base, -2 * @as(f32, @floatFromInt(i)) / size);
+        o.* = ramp.mix(y, i, angle);
+    }
+}
+
+/// Blends slowed and unchanged angles; see `PositionScaling`.
+const Ramp = struct {
+    low: f32,
+    high: f32,
+
+    fn init(y: PositionScaling, size: f32, base: f32) Ramp {
+        return .{
+            .low = @max(0, @floor(rampEdge(y, y.beta_fast, size, base))),
+            .high = @min(size - 1, @ceil(rampEdge(y, y.beta_slow, size, base))),
+        };
+    }
+
+    fn mix(r: Ramp, y: PositionScaling, i: usize, angle: f32) f32 {
+        const distance = (@as(f32, @floatFromInt(i)) - r.low) / @max(0.001, r.high - r.low);
+        const unscaled = 1 - std.math.clamp(distance, 0, 1);
+        const slowed = 1 / y.factor * angle;
+        return slowed * (1 - unscaled) + angle * unscaled;
+    }
+};
+
 /// The pair that turns `rotations` times over the original context.
 fn rampEdge(y: PositionScaling, rotations: f32, size: f32, base: f32) f32 {
     const context: f32 = @floatFromInt(y.original_context);
@@ -236,7 +262,7 @@ fn rampEdge(y: PositionScaling, rotations: f32, size: f32, base: f32) f32 {
 
 /// YaRN lengthens the rotated values by 1 + 0.1 ln(factor), and models can cancel that with their
 /// log multiplier.
-fn yarnMagnitude(y: PositionScaling) f32 {
+pub fn yarnMagnitude(y: PositionScaling) f32 {
     const usual = 1 + 0.1 * @log(y.factor);
     return usual / (1 + 0.1 * y.log_multiplier * @log(y.factor));
 }

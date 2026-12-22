@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const args = @import("args.zig");
 const Diagnostic = @import("../Diagnostic.zig");
+const mlx = @import("mlx.zig");
 const Model = @import("../model.zig").Model;
 const runtime = @import("../runtime.zig");
 const session = @import("../session.zig");
@@ -45,6 +46,8 @@ pub const Report = struct {
     /// The size of the weights, like `model_size` in llama-bench.
     model_bytes: u64,
     scalar: bool,
+    /// What did the calculations: "cpu", or for example "MLX on Metal, f16".
+    backend: []const u8,
     tests: []const Test,
 
     pub fn writeJson(report: Report, out: *std.Io.Writer) !void {
@@ -53,9 +56,10 @@ pub const Report = struct {
     }
 
     pub fn writeText(report: Report, out: *std.Io.Writer) !void {
-        try out.print("zlama:    {s}, {s}, {s} kernels\n", .{
-            report.zlama_commit, report.build_mode, if (report.scalar) "scalar" else "SIMD",
-        });
+        try out.print("zlama:    {s}, {s}, ", .{ report.zlama_commit, report.build_mode });
+        if (std.mem.eql(u8, report.backend, "cpu")) {
+            try out.print("{s} kernels\n", .{if (report.scalar) "scalar" else "SIMD"});
+        } else try out.print("{s}\n", .{report.backend});
         try out.print("cpu:      {s} (", .{report.cpu});
         for (report.cpu_features, 0..) |feature, i| {
             try out.print("{s}{s}", .{ if (i > 0) " " else "", feature });
@@ -77,6 +81,19 @@ pub fn run(
     model: *Model,
     diag: *Diagnostic,
 ) !args.ExitCode {
+    if (options.backend == .mlx) {
+        if (!mlx.available) return mlx.missing(diag);
+        var engine = mlx.open(gpa, model, options.mlx_precision, diag) catch |err| return mlx.exitCode(err);
+        defer engine.deinit();
+        var name: [64]u8 = undefined;
+        return runTests(io, gpa, options, model, .{
+            .engine = &engine,
+            // MLX decides itself how many threads to use.
+            .threads = @as([2]usize, .{ 0, 0 }),
+            .scalar = false,
+            .name = std.fmt.bufPrint(&name, "MLX on {s}, {t}", .{ engine.deviceName(), engine.precision }) catch unreachable,
+        }, diag);
+    }
     var engine = runtime.Runtime.init(io, gpa, model, .{
         .threads = options.threads,
         .threads_batch = options.threads_batch,
@@ -86,7 +103,23 @@ pub fn run(
         error.OutOfMemory => .out_of_memory,
     };
     defer engine.deinit();
+    return runTests(io, gpa, options, model, .{
+        .engine = &engine,
+        .threads = [2]usize{ engine.threads_batch, engine.threads },
+        .scalar = !engine.kernels.use_packed,
+        .name = "cpu",
+    }, diag);
+}
 
+/// `backend` holds the engine, the threads for prompts and for generation, and what to report.
+fn runTests(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    options: args.Bench,
+    model: *const Model,
+    backend: anytype,
+    diag: *Diagnostic,
+) !args.ExitCode {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -95,12 +128,13 @@ pub fn run(
     for ([_]Kind{ .prompt, .generation }, [_]u32{ options.prompt_tokens, options.gen_tokens }) |kind, tokens| {
         if (tokens == 0) continue;
         const samples = try arena.alloc(f64, options.repetitions);
-        measure(io, gpa, model, &engine, kind, tokens, samples, diag) catch |err| return switch (err) {
+        measure(io, gpa, model, backend.engine, kind, tokens, samples, diag) catch |err| return switch (@as(anyerror, err)) {
             error.ContextTooLarge => .usage,
             error.OutOfMemory => .out_of_memory,
             error.Interrupted => .interrupted,
+            else => .failure,
         };
-        try tests.append(arena, .init(kind, tokens, @intCast(if (kind == .prompt) engine.threads_batch else engine.threads), samples));
+        try tests.append(arena, .init(kind, tokens, @intCast(if (kind == .prompt) backend.threads[0] else backend.threads[1]), samples));
     }
 
     var cpu_buffer: [4096]u8 = undefined;
@@ -111,7 +145,8 @@ pub fn run(
         .cpu = cpuName(io, &cpu_buffer),
         .model_file = options.model,
         .model_bytes = model.weightBytes(),
-        .scalar = !engine.kernels.use_packed,
+        .scalar = backend.scalar,
+        .backend = backend.name,
         .tests = tests.items,
     };
     var buffer: [4096]u8 = undefined;
@@ -128,17 +163,35 @@ fn measure(
     io: std.Io,
     gpa: std.mem.Allocator,
     model: *const Model,
-    engine: *const runtime.Runtime,
+    engine: anytype,
     kind: Kind,
     tokens: u32,
     samples: []f64,
     diag: *Diagnostic,
 ) !void {
     // Like llama-bench, each test has a context that is just large enough.
-    var session_options: session.Options = .on(engine);
-    session_options.context = tokens;
-    var s: session.Session = try .init(gpa, model, engine.kernels, session_options, diag);
-    defer s.deinit(gpa);
+    if (@TypeOf(engine) == *runtime.Runtime) {
+        var session_options: session.Options = .on(engine);
+        session_options.context = tokens;
+        var s: session.Session = try .init(gpa, model, engine.kernels, session_options, diag);
+        defer s.deinit(gpa);
+        return time(io, gpa, model, &s, kind, tokens, samples, diag);
+    }
+    var s: mlx.backend.Session = try .init(gpa, engine, .{ .context = tokens }, diag);
+    defer s.deinit();
+    return time(io, gpa, model, &s, kind, tokens, samples, diag);
+}
+
+fn time(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    model: *const Model,
+    s: anytype,
+    kind: Kind,
+    tokens: u32,
+    samples: []f64,
+    diag: *Diagnostic,
+) !void {
 
     // The values do not affect the speed, so a fixed seed keeps runs repeatable.
     var prng: std.Random.DefaultPrng = .init(0);
@@ -148,17 +201,17 @@ fn measure(
     for (input) |*token| token.* = prng.random().uintLessThan(Token, model.settings.vocabulary);
 
     // llama-bench warms up with the whole prompt, or with one generated token.
-    try process(&s, kind, if (kind == .prompt) input else input[0..1]);
+    try process(s, kind, if (kind == .prompt) input else input[0..1]);
     for (samples) |*sample| {
         const start = std.Io.Clock.awake.now(io);
-        try process(&s, kind, input);
+        try process(s, kind, input);
         const elapsed: f64 = @floatFromInt(@max(1, start.untilNow(io, .awake).nanoseconds));
         sample.* = @as(f64, @floatFromInt(tokens)) * std.time.ns_per_s / elapsed;
     }
 }
 
 /// Processes `input` in an empty context: all at once as a prompt, or one token at a time.
-fn process(s: *session.Session, kind: Kind, input: []const Token) !void {
+fn process(s: anytype, kind: Kind, input: []const Token) !void {
     s.position = 0;
     switch (kind) {
         .prompt => _ = try s.process(input),
@@ -233,6 +286,7 @@ const example: Report = .{
     .model_file = "a \"b\".gguf",
     .model_bytes = 1 << 30,
     .scalar = true,
+    .backend = "cpu",
     .tests = &.{
         .{ .kind = .prompt, .tokens = 512, .threads = 14, .tokens_per_second = &.{ 1.5, 2.5 }, .mean = 2, .stddev = 0.7 },
         .{ .kind = .generation, .tokens = 128, .threads = 6, .tokens_per_second = &.{4}, .mean = 4, .stddev = 0 },
@@ -248,7 +302,7 @@ test "JSON has the fields of the contract" {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.written(), .{});
     defer parsed.deinit();
     const root = parsed.value.object;
-    try expectKeys(root, &.{ "zlama_commit", "build_mode", "cpu_features", "cpu", "model_file", "model_bytes", "scalar", "tests" });
+    try expectKeys(root, &.{ "zlama_commit", "build_mode", "cpu_features", "cpu", "model_file", "model_bytes", "scalar", "backend", "tests" });
     try std.testing.expectEqualStrings("a \"b\".gguf", root.get("model_file").?.string);
     try std.testing.expectEqual(1 << 30, root.get("model_bytes").?.integer);
     try std.testing.expect(root.get("scalar").?.bool);

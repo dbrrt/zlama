@@ -222,7 +222,7 @@ const Heads = struct {
 };
 
 /// Grows with the logarithm of the number of original contexts before `position`.
-fn attentionTemperature(c: *const Settings, position: usize) f32 {
+pub fn attentionTemperature(c: *const Settings, position: usize) f32 {
     if (c.temperature_scale == 0) return 1;
     const contexts: f64 = @floatFromInt(position / c.position_scaling.?.original_context);
     return @floatCast(@log(contexts + 1) * c.temperature_scale + 1);

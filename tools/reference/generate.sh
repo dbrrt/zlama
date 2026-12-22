@@ -3,7 +3,7 @@
 #
 #   tools/reference/generate.sh <model.gguf> <output.jsonl> [prompts.jsonl]
 #
-# DUMP_PLAIN, DUMP_FLASH and DUMP_BATCH change how llama.cpp calculates; see dump.cpp.
+# DUMP_PLAIN, DUMP_FLASH, DUMP_BATCH and DUMP_GPU change how llama.cpp calculates; see dump.cpp.
 # Environment: THREADS (default 6), OUTPUT_TOKENS (default 128), ONLY (prompt ids, comma-separated),
 # TOLERANCE (near_tie_tolerance, default 0; see tests/reference/README.md).
 set -euo pipefail
@@ -18,15 +18,23 @@ build_dir=$here/build
 tool=$build_dir/bin/zlama-dump
 
 if [[ ! -x $tool || $here/dump.cpp -nt $tool ]]; then
-    g++ -std=c++17 -O2 -o "$tool" "$here/dump.cpp" \
+    if [[ $(uname) == Darwin ]]; then
+        system=("$build_dir/ggml/src/ggml-metal/libggml-metal.a" -framework Foundation
+            -framework Metal -framework MetalKit -framework Accelerate)
+    else
+        system=(-fopenmp -lpthread -ldl -lm)
+    fi
+    c++ -std=c++17 -O2 -o "$tool" "$here/dump.cpp" \
         -I "$source_dir/include" -I "$source_dir/ggml/include" -I "$source_dir/vendor" \
         "$build_dir/src/libllama.a" "$build_dir/ggml/src/libggml.a" \
         "$build_dir/ggml/src/libggml-cpu.a" "$build_dir/ggml/src/libggml-base.a" \
-        -fopenmp -lpthread -ldl -lm
+        "${system[@]}"
 fi
 
 commit=$(sed -n 's/^commit=//p' "$here/PIN")
-hash=$(sha256sum "$model" | cut -d' ' -f1)
+sha256=(sha256sum)
+command -v sha256sum >/dev/null || sha256=(shasum -a 256)
+hash=$("${sha256[@]}" "$model" | cut -d' ' -f1)
 header=$(printf '{"format": 1, "llama_cpp_commit": "%s", "model_name": "", "model_sha256": "%s", "top_k": 0, "near_tie_tolerance": %s}' \
     "$commit" "$hash" "${TOLERANCE:-0.0}")
 "$tool" "$model" "$prompts" "$header" "${THREADS:-6}" "${OUTPUT_TOKENS:-128}" ${ONLY:+"$ONLY"} >"$output.part"

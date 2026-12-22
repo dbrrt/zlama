@@ -3,10 +3,32 @@
 //! Work is claimed in small pieces from a shared counter, so slower cores simply take fewer pieces.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const Diagnostic = @import("Diagnostic.zig");
 
 pub const max_threads = 256;
+
+const is_linux = builtin.os.tag == .linux;
+const Affinity = if (is_linux) linux.cpu_set_t else void;
+
+/// Sleeping until another thread changes a value.
+const futex = struct {
+    /// Returns at the latest when `wake` is called. Does not sleep if the value is not `expected`.
+    fn wait(value: *std.atomic.Value(u32), expected: u32) void {
+        if (is_linux) {
+            _ = linux.futex_4arg(&value.raw, .{ .cmd = .WAIT, .private = true }, expected, null);
+        } else if (builtin.os.tag.isDarwin()) {
+            _ = std.c.__ulock_wait2(.{ .op = .COMPARE_AND_WAIT, .NO_ERRNO = true }, &value.raw, expected, 0, 0);
+        } else @compileError("zlama does not support this operating system");
+    }
+
+    fn wake(value: *std.atomic.Value(u32)) void {
+        if (is_linux) {
+            _ = linux.futex_3arg(&value.raw, .{ .cmd = .WAKE, .private = true }, 1);
+        } else _ = std.c.__ulock_wake(.{ .op = .COMPARE_AND_WAIT, .NO_ERRNO = true }, &value.raw, 0);
+    }
+};
 
 /// The CPUs of this machine in the order in which threads are placed on them.
 pub const Topology = struct {
@@ -18,7 +40,9 @@ pub const Topology = struct {
     efficient: usize = 0,
 
     /// Reads the layout from `/sys`. CPUs that this process may not run on are left out.
+    /// Other systems than Linux only tell the number of CPUs.
     pub fn detect(io: std.Io) Topology {
+        if (!is_linux) return .uniform(std.Thread.getCpuCount() catch 1);
         var allowed: linux.cpu_set_t = @splat(0);
         _ = linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &allowed);
         var efficient: CpuSet = .initEmpty();
@@ -35,6 +59,13 @@ pub const Topology = struct {
             if (kind == 0) t.performance += 1;
             if (kind == 1) t.efficient += 1;
         };
+        return t;
+    }
+
+    fn uniform(cpus: usize) Topology {
+        var t: Topology = .{ .count = @min(cpus, max_threads) };
+        t.performance = t.count;
+        for (&t.order, 0..) |*cpu, i| cpu.* = @intCast(i);
         return t;
     }
 
@@ -84,7 +115,7 @@ pub const Topology = struct {
 pub const Pool = struct {
     gpa: std.mem.Allocator,
     workers: []Worker,
-    old_affinity: linux.cpu_set_t,
+    old_affinity: Affinity,
 
     /// Job number in the upper bits and number of active threads in the lower ones. Together they
     /// tell a thread whether it takes part, so one that does not never looks at `job`.
@@ -118,8 +149,8 @@ pub const Pool = struct {
         const workers = try gpa.alloc(Worker, count);
         errdefer gpa.free(workers);
         for (workers, topology.order[0..count]) |*worker, cpu| worker.* = .{ .cpu = cpu };
-        pool.* = .{ .gpa = gpa, .workers = workers, .old_affinity = @splat(0) };
-        _ = linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &pool.old_affinity);
+        pool.* = .{ .gpa = gpa, .workers = workers, .old_affinity = if (is_linux) @splat(0) else {} };
+        if (is_linux) _ = linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &pool.old_affinity);
 
         var started: usize = 1;
         errdefer pool.stop(started);
@@ -132,7 +163,7 @@ pub const Pool = struct {
 
     pub fn deinit(pool: *Pool) void {
         pool.stop(pool.workers.len);
-        linux.sched_setaffinity(0, &pool.old_affinity) catch {};
+        if (is_linux) linux.sched_setaffinity(0, &pool.old_affinity) catch {};
         pool.gpa.free(pool.workers);
         pool.gpa.destroy(pool);
     }
@@ -193,7 +224,7 @@ pub const Pool = struct {
         for (pool.workers[1..@max(1, wake)]) |*worker| {
             if (worker.asleep.load(.seq_cst) == 0) continue;
             worker.asleep.store(0, .seq_cst);
-            _ = linux.futex_3arg(&worker.asleep.raw, .{ .cmd = .WAKE, .private = true }, 1);
+            futex.wake(&worker.asleep);
         }
     }
 
@@ -222,12 +253,13 @@ pub const Pool = struct {
             // Either this sees the new ticket, or `publish` sees that this thread is asleep.
             worker.asleep.store(1, .seq_cst);
             if (pool.ticket.load(.seq_cst) == seen)
-                _ = linux.futex_4arg(&worker.asleep.raw, .{ .cmd = .WAIT, .private = true }, 1, null);
+                futex.wait(&worker.asleep, 1);
             worker.asleep.store(0, .seq_cst);
         }
     }
 
     fn pin(cpu: u16) void {
+        if (!is_linux) return;
         const bits = @bitSizeOf(usize);
         var set: linux.cpu_set_t = @splat(0);
         set[cpu / bits] = @as(usize, 1) << @intCast(cpu % bits);

@@ -4,6 +4,7 @@
 const std = @import("std");
 const args = @import("args.zig");
 const Diagnostic = @import("../Diagnostic.zig");
+const mlx = @import("mlx.zig");
 const Model = @import("../model.zig").Model;
 const runtime = @import("../runtime.zig");
 const session = @import("../session.zig");
@@ -101,6 +102,24 @@ pub fn run(
     var vocabulary: tokenizer.Tokenizer = try .init(gpa, &model.file, diag);
     defer vocabulary.deinit();
 
+    var buffer: [4096]u8 = undefined;
+    var file_writer = std.Io.File.stdout().writer(io, &buffer);
+    const out = &file_writer.interface;
+    if (options.backend == .mlx) {
+        if (!mlx.available) return mlx.missing(diag);
+        var engine = mlx.open(gpa, model, options.mlx_precision, diag) catch |err| return mlx.exitCode(err);
+        defer engine.deinit();
+        var total: Totals = .{};
+        for (reference.prompts) |prompt| {
+            if (options.only) |only| if (!isListed(only, prompt.id)) continue;
+            var s = mlx.backend.Session.init(gpa, &engine, .{ .context = contextFor(prompt) }, diag) catch |err| return mlx.exitCode(err);
+            defer s.deinit();
+            total.add(try checkPrompt(gpa, &vocabulary, &s, prompt, reference.header.near_tie_tolerance, out));
+            try out.flush();
+        }
+        return report(total, reference.header, out);
+    }
+
     var engine = runtime.Runtime.init(io, gpa, model, .{
         .threads = options.threads,
         .threads_batch = options.threads_batch,
@@ -111,15 +130,11 @@ pub fn run(
     };
     defer engine.deinit();
 
-    var buffer: [4096]u8 = undefined;
-    var file_writer = std.Io.File.stdout().writer(io, &buffer);
-    const out = &file_writer.interface;
-
     var total: Totals = .{};
     for (reference.prompts) |prompt| {
         if (options.only) |only| if (!isListed(only, prompt.id)) continue;
         var session_options: session.Options = .on(&engine);
-        session_options.context = @intCast(prompt.prompt_tokens.len + prompt.output_tokens.len);
+        session_options.context = contextFor(prompt);
         var s = session.Session.init(gpa, model, engine.kernels, session_options, diag) catch |err| return switch (err) {
             error.ContextTooLarge => .failure,
             error.OutOfMemory => .out_of_memory,
@@ -129,8 +144,16 @@ pub fn run(
         total.add(result);
         try out.flush();
     }
+    return report(total, reference.header, out);
+}
+
+fn contextFor(prompt: Prompt) u32 {
+    return @intCast(prompt.prompt_tokens.len + prompt.output_tokens.len);
+}
+
+fn report(total: Totals, header: Header, out: *std.Io.Writer) !args.ExitCode {
     const difference = total.scoreDifference();
-    const limit = reference.header.score_difference_limit;
+    const limit = header.score_difference_limit;
     const failed = total.failed() or difference > limit;
     try out.print("\n{s}: {d} prompts, {d} positions, {d} mismatches, {d} near-ties, {d} tokenisation differences\n", .{
         if (failed) "FAIL" else "PASS",
@@ -179,7 +202,7 @@ const Totals = struct {
 fn checkPrompt(
     gpa: std.mem.Allocator,
     vocabulary: *const tokenizer.Tokenizer,
-    s: *session.Session,
+    s: anytype,
     prompt: Prompt,
     tolerance: f32,
     out: *std.Io.Writer,

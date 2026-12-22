@@ -83,10 +83,7 @@ pub const Session = struct {
         options: Options,
         diag: *Diagnostic,
     ) InitError!Session {
-        const limit = model.settings.context_limit;
-        const context = options.context orelse @min(default_context, limit);
-        if (context < 1 or context > limit)
-            return diag.fail(error.ContextTooLarge, "the context size {d} is outside 1 to {d}, the model's limit", .{ context, limit });
+        const context = try contextSize(options.context, model.settings.context_limit, diag);
 
         var s: Session = undefined;
         s.model = model;
@@ -251,6 +248,14 @@ const Sizes = struct {
         return total;
     }
 };
+
+/// The number of tokens to reserve memory for, if the model allows that many.
+pub fn contextSize(wanted: ?u32, limit: u32, diag: *Diagnostic) error{ContextTooLarge}!u32 {
+    const context = wanted orelse @min(default_context, limit);
+    if (context < 1 or context > limit)
+        return diag.fail(error.ContextTooLarge, "the context size {d} is outside 1 to {d}, the model's limit", .{ context, limit });
+    return context;
+}
 
 pub fn gib(bytes: u64) f64 {
     return @as(f64, @floatFromInt(bytes)) / (1 << 30);

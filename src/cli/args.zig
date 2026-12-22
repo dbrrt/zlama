@@ -39,13 +39,32 @@ const common_options = [_]Option{
     .{ .short = "-t", .long = "--threads", .field = "threads", .max = max_threads },
     .{ .short = "-tb", .long = "--threads-batch", .field = "threads_batch", .max = max_threads },
     .{ .long = "--scalar", .field = "scalar" },
+    .{ .long = "--backend", .field = "backend" },
+    .{ .long = "--mlx-precision", .field = "mlx_precision" },
 };
+
+pub const Backend = enum { cpu, mlx };
+
+/// The type of the numbers between the weights; see `mlx/backend.zig`.
+pub const MlxPrecision = enum { f16, f32 };
+
+/// Refuses options that would have no effect, for all commands.
+fn checkBackend(options: anytype, diag: *Diagnostic) error{Usage}!void {
+    switch (options.backend) {
+        .cpu => if (options.mlx_precision != null)
+            return diag.fail(error.Usage, "--mlx-precision requires --backend mlx", .{}),
+        .mlx => if (options.scalar or options.threads != null or options.threads_batch != null)
+            return diag.fail(error.Usage, "--scalar, --threads and --threads-batch have no effect with --backend mlx", .{}),
+    }
+}
 
 pub const Generate = struct {
     model: []const u8 = "",
     threads: ?u32 = null,
     threads_batch: ?u32 = null,
     scalar: bool = false,
+    backend: Backend = .cpu,
+    mlx_precision: ?MlxPrecision = null,
     prompt: ?[]const u8 = null,
     /// "-" means standard input.
     file: ?[]const u8 = null,
@@ -79,6 +98,8 @@ pub const Generate = struct {
             return diag.fail(error.Usage, "--system requires --chat", .{});
         if (g.draft_model == null and (g.draft_tokens != null or g.draft_min_probability != null))
             return diag.fail(error.Usage, "--draft-tokens and --draft-min-probability require --draft-model", .{});
+        if (g.draft_model != null and g.backend == .mlx)
+            return diag.fail(error.Usage, "--draft-model does not work with --backend mlx yet", .{});
     }
 };
 
@@ -87,6 +108,8 @@ pub const Bench = struct {
     threads: ?u32 = null,
     threads_batch: ?u32 = null,
     scalar: bool = false,
+    backend: Backend = .cpu,
+    mlx_precision: ?MlxPrecision = null,
     prompt_tokens: u32 = 512,
     gen_tokens: u32 = 128,
     repetitions: u32 = 5,
@@ -110,6 +133,8 @@ pub const Verify = struct {
     threads: ?u32 = null,
     threads_batch: ?u32 = null,
     scalar: bool = false,
+    backend: Backend = .cpu,
+    mlx_precision: ?MlxPrecision = null,
     reference: ?[]const u8 = null,
     /// Comma-separated prompt ids.
     only: ?[]const u8 = null,
@@ -169,6 +194,8 @@ fn parseOptions(comptime T: type, args: []const []const u8, diag: *Diagnostic) e
                     @field(result, option.field) = switch (Field) {
                         []const u8, ?[]const u8 => args[i],
                         u32, ?u32 => try parseNumber(option, args[i], diag),
+                        Backend => try parseName(Backend, option, args[i], diag),
+                        ?MlxPrecision => try parseName(MlxPrecision, option, args[i], diag),
                         else => comptime unreachable,
                     };
                 }
@@ -179,8 +206,17 @@ fn parseOptions(comptime T: type, args: []const []const u8, diag: *Diagnostic) e
     }
 
     if (result.model.len == 0) return diag.fail(error.Usage, "--model is required", .{});
+    try checkBackend(result, diag);
     try result.check(diag);
     return result;
+}
+
+fn parseName(comptime T: type, comptime option: Option, text: []const u8, diag: *Diagnostic) error{Usage}!T {
+    return std.meta.stringToEnum(T, text) orelse {
+        const names = comptime std.meta.fieldNames(T);
+        comptime std.debug.assert(names.len == 2);
+        return diag.fail(error.Usage, "{s} must be {s} or {s}, not {f}", .{ option.long, names[0], names[1], Diagnostic.quoted(text) });
+    };
 }
 
 fn parseNumber(comptime option: Option, text: []const u8, diag: *Diagnostic) error{Usage}!u32 {
@@ -263,9 +299,22 @@ test "wrong use is explained" {
         &.{ "generate", "-m", "x", "-p", "a", "--draft-tokens", "4" },
     );
     try expectUsageError(
+        "--draft-model does not work with --backend mlx yet",
+        &.{ "generate", "-m", "x", "-p", "a", "--draft-model", "y", "--backend", "mlx" },
+    );
+    try expectUsageError(
         "--prompt-tokens and --gen-tokens are both 0",
         &.{ "bench", "-m", "x", "--prompt-tokens", "0", "--gen-tokens", "0" },
     );
+    try expectUsageError(
+        "--mlx-precision requires --backend mlx",
+        &.{ "bench", "-m", "x", "--mlx-precision", "f32" },
+    );
+    try expectUsageError(
+        "--scalar, --threads and --threads-batch have no effect with --backend mlx",
+        &.{ "bench", "-m", "x", "--backend", "mlx", "-t", "4" },
+    );
+    try expectUsageError("--backend must be cpu or mlx, not 'gpu'", &.{ "bench", "-m", "x", "--backend", "gpu" });
     // Out of range
     for ([_][]const u8{ "0", "1025", "-1", "two", "", "99999999999" }) |bad| {
         var diag: Diagnostic = .{};

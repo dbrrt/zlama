@@ -5,6 +5,7 @@ const args = @import("args.zig");
 const chat = @import("../chat.zig");
 const Diagnostic = @import("../Diagnostic.zig");
 const gguf = @import("../gguf.zig");
+const mlx = @import("mlx.zig");
 const Model = @import("../model.zig").Model;
 const runtime = @import("../runtime.zig");
 const session = @import("../session.zig");
@@ -56,6 +57,17 @@ pub fn run(
         try chat.encode(gpa, model.settings.architecture, &vocabulary, .{ .system = options.system, .user = text }, &prompt, diag);
     } else {
         try vocabulary.encode(gpa, text, .recognise, &prompt);
+    }
+
+    if (options.backend == .mlx) {
+        if (!mlx.available) return mlx.missing(diag);
+        var engine = mlx.open(gpa, model, options.mlx_precision, diag) catch |err| return mlx.exitCode(err);
+        defer engine.deinit();
+        var s = mlx.backend.Session.init(gpa, &engine, .{ .context = options.context, .cancel = &interrupted }, diag) catch |err| return mlx.exitCode(err);
+        defer s.deinit();
+        if (prompt.items.len > s.context) return promptTooLong(prompt.items.len, s.context, diag);
+        var generator: OneByOne(@TypeOf(s)) = .{ .session = &s };
+        return answer(io, &generator, &vocabulary, prompt.items, options.max_tokens);
     }
 
     var engine = runtime.Runtime.init(io, gpa, model, .{
@@ -111,8 +123,7 @@ pub fn run(
         error.ContextTooLarge => .usage,
         error.OutOfMemory => .out_of_memory,
     };
-    if (prompt.items.len > s.context)
-        return diag.fail(args.ExitCode.out_of_memory, "the prompt has {d} tokens, which do not fit in the context of {d}", .{ prompt.items.len, s.context });
+    if (prompt.items.len > s.context) return promptTooLong(prompt.items.len, s.context, diag);
 
     const history = gpa.alloc(Token, s.context + 1) catch
         return diag.fail(args.ExitCode.out_of_memory, "there is not enough memory", .{});
@@ -122,8 +133,48 @@ pub fn run(
         .proposals = @min(draft_tokens, s.score_rows - 1),
         .min_probability = @as(f32, @floatFromInt(options.draft_min_probability orelse 0)) / 100,
     } else null, history);
+    const code = try answer(io, &generator, &vocabulary, prompt.items, options.max_tokens);
+    if (draft != null) std.debug.print("draft: {d} of {d} proposed tokens accepted\n", .{ generator.accepted, generator.proposed });
+    return code;
+}
 
-    // Nothing below this line allocates memory.
+fn promptTooLong(tokens: usize, context: usize, diag: *Diagnostic) args.ExitCode {
+    return diag.fail(args.ExitCode.out_of_memory, "the prompt has {d} tokens, which do not fit in the context of {d}", .{ tokens, context });
+}
+
+/// Generates one token at a time with a session of any backend, with the interface of `speculative.Generator`.
+fn OneByOne(comptime Session: type) type {
+    return struct {
+        session: *Session,
+        last: [1]Token = undefined,
+
+        const Self = @This();
+
+        fn start(g: *Self, prompt: []const Token) !Token {
+            g.last[0] = session.greedy(try g.session.process(prompt));
+            return g.last[0];
+        }
+
+        fn isFull(g: *const Self) bool {
+            return g.session.position == g.session.context;
+        }
+
+        fn next(g: *Self) ![]const Token {
+            g.last[0] = session.greedy(try g.session.process(&g.last));
+            return &g.last;
+        }
+    };
+}
+
+/// Processes the prompt, prints what follows it, and then the speed.
+fn answer(
+    io: std.Io,
+    generator: anytype,
+    vocabulary: *const tokenizer.Tokenizer,
+    prompt: []const Token,
+    max_tokens: ?u32,
+) !args.ExitCode {
+    // Nothing below this line allocates memory, except inside MLX.
     var buffer: [4096]u8 = undefined;
     var file_writer = std.Io.File.stdout().writer(io, &buffer);
     const out = &file_writer.interface;
@@ -132,7 +183,7 @@ pub fn run(
     const start = std.Io.Clock.awake.now(io);
     var prompt_time: std.Io.Duration = .zero;
     var count: u32 = 0;
-    const reason = generate(io, &generator, &vocabulary, prompt.items, options.max_tokens, out, start, &prompt_time, &count) catch |err| switch (err) {
+    const reason = generate(io, generator, vocabulary, prompt, max_tokens, out, start, &prompt_time, &count) catch |err| switch (err) {
         error.Interrupted => StopReason.interrupted,
         else => return err,
     };
@@ -140,19 +191,18 @@ pub fn run(
     const total = start.untilNow(io, .awake);
 
     // The first new token comes from processing the prompt, so it does not count as generated.
-    std.debug.print("\n\nstopped: {t}\nprompt: {d} tokens", .{ reason, prompt.items.len });
-    printSpeed(prompt.items.len, prompt_time);
+    std.debug.print("\n\nstopped: {t}\nprompt: {d} tokens", .{ reason, prompt.len });
+    printSpeed(prompt.len, prompt_time);
     std.debug.print("\ngenerated: {d} tokens", .{count});
     if (prompt_time.nanoseconds > 0)
         printSpeed(count -| 1, .{ .nanoseconds = total.nanoseconds - prompt_time.nanoseconds });
-    if (draft != null) std.debug.print("\ndraft: {d} of {d} proposed tokens accepted", .{ generator.accepted, generator.proposed });
     std.debug.print("\n", .{});
     return if (reason == .interrupted) .interrupted else .success;
 }
 
 fn generate(
     io: std.Io,
-    generator: *speculative.Generator,
+    generator: anytype,
     vocabulary: *const tokenizer.Tokenizer,
     prompt: []const Token,
     max_tokens: ?u32,
