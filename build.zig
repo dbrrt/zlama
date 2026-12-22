@@ -68,7 +68,10 @@ pub fn build(b: *std.Build) void {
     // No test runs the program itself, so at least compile it.
     test_step.dependOn(&exe.step);
     const unit = b.addTest(.{ .name = "unit", .root_module = zlama, .use_llvm = true });
-    test_step.dependOn(&b.addRunArtifact(unit).step);
+    const run_unit = b.addRunArtifact(unit);
+    // It reads tests/reference, so an earlier result does not hold after a change there.
+    run_unit.has_side_effects = true;
+    test_step.dependOn(&run_unit.step);
 
     const names = [_][]const u8{ "gguf_damaged", "model_loading", "no_alloc", "vocabulary", "kernels_diff", "engine", "speculative", "mlx" };
     for (names[0 .. names.len - @intFromBool(mlx_prefix == null)]) |name| {

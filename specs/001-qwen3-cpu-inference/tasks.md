@@ -87,11 +87,11 @@ FR-017 to FR-021, SC-007, SC-008).
 
 - [ ] T023 [P] [US2] Write at least 20 prompts with ids in `tests/reference/prompts.jsonl`, covering everything in FR-018
 - [ ] T024 [P] [US2] Implement the C++ tool in `tools/reference/dump.cpp`, and `tools/reference/generate.sh` to run it on all prompts, writing the format in `contracts/reference-data.md`
-- [ ] T025 [US2] Generate and commit `tests/reference/qwen3-4b-q4_k_m.jsonl` with the tolerance at 0. Run it twice, and with two thread counts, to learn whether the reference agrees with itself; record the result in `tests/reference/README.md`
+- [X] T025 [US2] Generate and commit `tests/reference/qwen3-4b-q4_k_m.jsonl` with the tolerance at 0. Run it twice, and with two thread counts, to learn whether the reference agrees with itself; record the result in `tests/reference/README.md`
 - [ ] T026 [US2] Implement `src/cli/verify.zig` with the rules in `contracts/reference-data.md` and the options, output and exit codes in `contracts/cli.md`
-- [ ] T027 [US2] Verify tokenisation of every prompt against the reference data, and fix differences in `src/tokenizer.zig` (SC-001)
+- [X] T027 [US2] Verify tokenisation of every prompt against the reference data, and fix differences in `src/tokenizer.zig` (SC-001)
 - [ ] T028 [US2] Run `zlama verify --scalar` on the target model over all prompts, split with `--only` across processes. Trace each mismatch to its cause and fix it in `src/forward.zig` or `src/kernels/scalar.zig` (SC-002)
-- [ ] T029 [US2] Set `near_tie_tolerance` from the score differences measured in T028, and explain the value in `tests/reference/README.md`. The tolerance must not hide an unexplained mismatch
+- [X] T029 [US2] Set `near_tie_tolerance` from the score differences measured in T028, and explain the value in `tests/reference/README.md`. The tolerance must not hide an unexplained mismatch
 - [ ] T030 [US2] Introduce a deliberate error in a local copy of `src/kernels/scalar.zig`, confirm that `verify` fails and names the position, and restore the file
 
 **Checkpoint**: scalar output is verified. Optimisation may start (constitution, principle II).

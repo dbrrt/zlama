@@ -341,3 +341,24 @@ test "a missing model" {
     try std.testing.expect(modelIsMissing(std.testing.io, "/nonexistent/model.gguf"));
     try std.testing.expect(!modelIsMissing(std.testing.io, "/"));
 }
+
+test "all reference data in the repository is valid" {
+    const io = std.testing.io;
+    var dir = try std.Io.Dir.cwd().openDir(io, "tests/reference", .{ .iterate = true });
+    defer dir.close(io);
+    var files: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        // The prompts are the input for the reference data.
+        if (!std.mem.endsWith(u8, entry.name, ".jsonl") or std.mem.startsWith(u8, entry.name, "prompts")) continue;
+        errdefer std.debug.print("in tests/reference/{s}\n", .{entry.name});
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const text = try dir.readFileAlloc(io, entry.name, arena.allocator(), .limited(max_reference_bytes));
+        const reference = try Reference.parse(arena.allocator(), text);
+        // Without a limit, no difference in the scores would be accepted.
+        try std.testing.expect(reference.header.score_difference_limit > 0);
+        files += 1;
+    }
+    try std.testing.expect(files > 0);
+}
