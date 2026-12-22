@@ -487,6 +487,8 @@ pub const Options = struct {
     /// Like in `session.Options`.
     context: ?u32 = null,
     batch: u32 = session.default_batch,
+    /// The largest number of tokens for which `processAll` can return scores.
+    score_rows: u32 = 1,
     /// Looked at between batches. MLX cannot stop a calculation that has begun.
     cancel: ?*const std.atomic.Value(bool) = null,
 };
@@ -499,6 +501,7 @@ pub const Session = struct {
     cancel: ?*const std.atomic.Value(bool),
     context: u32,
     batch: u32,
+    score_rows: u32,
     /// Number of tokens in the cache.
     position: u32 = 0,
     /// Two arrays for each layer, keys and values: 1 x key/value heads x context x head size.
@@ -521,7 +524,8 @@ pub const Session = struct {
         errdefer gpa.free(results);
         const embeddings = try gpa.alloc(f32, @as(usize, batch) * settings.width);
         errdefer gpa.free(embeddings);
-        const scores = try gpa.alloc(f32, settings.vocabulary);
+        const score_rows = std.math.clamp(options.score_rows, 1, batch);
+        const scores = try gpa.alloc(f32, @as(usize, settings.vocabulary) * score_rows);
         errdefer gpa.free(scores);
         const temperatures = try gpa.alloc(f32, batch);
         errdefer gpa.free(temperatures);
@@ -549,6 +553,7 @@ pub const Session = struct {
             .cancel = options.cancel,
             .context = context,
             .batch = batch,
+            .score_rows = score_rows,
             .caches = caches,
             .results = results,
             .embeddings = embeddings,
@@ -577,19 +582,33 @@ pub const Session = struct {
             if (s.cancel) |cancel| if (cancel.load(.monotonic)) return error.Interrupted;
             const part = rest[0..@min(rest.len, s.batch)];
             rest = rest[part.len..];
-            if (!s.run(part, rest.len == 0))
+            if (!s.run(part, @intFromBool(rest.len == 0)))
                 return s.diag.fail(error.BackendFailed, "MLX: {s}", .{message});
             s.position += @intCast(part.len);
         }
-        return s.scores;
+        return s.scores[0..s.engine.model.settings.vocabulary];
     }
 
-    /// Returns false if MLX failed.
-    fn run(s: *Session, tokens: []const Token, wants_scores: bool) bool {
+    /// See `session.Session.processAll`: returns the scores after every token, for at most `score_rows`
+    /// of them.
+    pub fn processAll(s: *Session, tokens: []const Token) error{ Interrupted, BackendFailed }![]const f32 {
+        std.debug.assert(tokens.len > 0 and tokens.len <= s.score_rows and tokens.len <= s.context - s.position);
+        if (s.cancel) |cancel| if (cancel.load(.monotonic)) return error.Interrupted;
+        if (!s.run(tokens, tokens.len))
+            return s.diag.fail(error.BackendFailed, "MLX: {s}", .{message});
+        s.position += @intCast(tokens.len);
+        return s.scores[0 .. tokens.len * s.engine.model.settings.vocabulary];
+    }
+
+    /// Calculates the scores after each of the last `score_rows` tokens. Returns false if MLX failed.
+    fn run(s: *Session, tokens: []const Token, score_rows: usize) bool {
         const e = s.engine;
         const settings = &e.model.settings;
         const width: usize = settings.width;
         const n: c_int = @intCast(tokens.len);
+        // MLX frees the buffers of a calculation shortly after its results are ready. A cache that the
+        // previous calculation still refers to would be copied instead of updated in place.
+        if (c.mlx_synchronize(e.stream) != 0) return false;
         var g: Graph = .{ .stream = e.stream };
         defer g.release();
 
@@ -614,12 +633,13 @@ pub const Session = struct {
         }
 
         @memcpy(s.results[0..s.caches.len], s.caches);
-        if (!wants_scores) {
+        if (score_rows == 0) {
             g.evaluate(s.results[0..s.caches.len]);
             return !g.failed;
         }
+        const first: c_int = n - @as(c_int, @intCast(score_rows));
         const last = g.op(c.mlx_slice, .{
-            hidden, &[_]c_int{ 0, n - 1, 0 }, 3, &[_]c_int{ 1, n, @as(c_int, @intCast(width)) }, 3, &[_]c_int{ 1, 1, 1 }, 3,
+            hidden, &[_]c_int{ 0, first, 0 }, 3, &[_]c_int{ 1, n, @as(c_int, @intCast(width)) }, 3, &[_]c_int{ 1, 1, 1 }, 3,
         });
         const product = g.multiply(g.norm(last, e.output_norm, settings.norm_epsilon), e.output);
         const scores = g.op(c.mlx_astype, .{ product, @as(c.mlx_dtype, c.MLX_FLOAT32) });
@@ -628,7 +648,8 @@ pub const Session = struct {
         if (g.failed) return false;
         const values = c.mlx_array_data_float32(scores);
         if (values == null) return false;
-        @memcpy(s.scores, values[0..s.scores.len]);
+        const count = score_rows * settings.vocabulary;
+        @memcpy(s.scores[0..count], values[0..count]);
         return true;
     }
 

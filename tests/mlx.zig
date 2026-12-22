@@ -45,13 +45,21 @@ fn largestDifference(comptime family: []const u8, format: Format, id: u32, preci
     defer engine.deinit();
     var largest: f32 = 0;
     for ([_]u32{ 1, 7, 64 }) |batch| {
-        var s: zlama.mlx.Session = try .init(gpa, &engine, .{ .batch = batch }, &diag);
+        var s: zlama.mlx.Session = try .init(gpa, &engine, .{ .batch = batch, .score_rows = 5 }, &diag);
         defer s.deinit();
-        while (s.position < tokens.len) {
-            // Prompts of more than one batch, and single tokens.
-            const count = @min(tokens.len - s.position, if (s.position % 2 == 0) batch + 3 else 1);
-            const scores = try s.process(tokens[s.position..][0..count]);
-            for (expected[(s.position - 1) * vocabulary ..][0..vocabulary], scores) |e, v| {
+        var turn: usize = 0;
+        while (s.position < tokens.len) : (turn += 1) {
+            // Prompts of more than one batch, single tokens, and a few tokens with scores for each of
+            // them, as a draft model needs them.
+            const count = @min(tokens.len - s.position, switch (turn % 3) {
+                0 => batch + 3,
+                1 => 1,
+                else => 4,
+            });
+            const part = tokens[s.position..][0..count];
+            const rows = if (count <= s.score_rows) count else 1;
+            const scores = if (rows == count) try s.processAll(part) else try s.process(part);
+            for (expected[(s.position - rows) * vocabulary ..][0 .. rows * vocabulary], scores) |e, v| {
                 // `@max` would drop NaN.
                 if (!std.math.isFinite(v)) return error.ScoreIsNotFinite;
                 largest = @max(largest, @abs(e - v));
@@ -190,4 +198,82 @@ test "what does not fit in the GPU's memory is refused" {
     try std.testing.expectEqual(before, try activeMemory());
     var s: zlama.mlx.Session = try .init(gpa, &engine, .{ .context = 99 }, &diag);
     s.deinit();
+}
+
+const Generator = zlama.speculative.GeneratorFor(zlama.mlx.Session);
+
+/// How far the generated tokens are from the best ones, measured by the scores that the model gives
+/// when it processes one token at a time.
+const Choices = struct {
+    /// The largest amount by which a generated token scored below the best one.
+    largest_gap: f32 = 0,
+    proposed: usize = 0,
+    accepted: usize = 0,
+};
+
+fn generateWithDraft(target: *zlama.mlx.Engine, draft: ?*zlama.mlx.Engine, proposals: u32, diag: *zlama.Diagnostic) !Choices {
+    const context = 100;
+    const prompt = [_]zlama.tokenizer.Token{ 5, 100, 42, 7, 260 };
+    var history: [context + 1]zlama.tokenizer.Token = undefined;
+    var s: zlama.mlx.Session = try .init(gpa, target, .{ .context = context, .score_rows = proposals + 1 }, diag);
+    defer s.deinit();
+    var d: ?zlama.mlx.Session = if (draft) |engine| try .init(gpa, engine, .{ .context = context }, diag) else null;
+    defer if (d) |*session| session.deinit();
+    var g: Generator = .init(&s, if (d) |*session| .{ .session = session, .proposals = proposals, .min_probability = 0 } else null, &history);
+    _ = try g.start(&prompt);
+    while (!g.isFull()) _ = try g.next();
+    try std.testing.expectEqual(context + 1, g.len);
+
+    var check: zlama.mlx.Session = try .init(gpa, target, .{ .context = context }, diag);
+    defer check.deinit();
+    var result: Choices = .{ .proposed = g.proposed, .accepted = g.accepted };
+    var scores = try check.process(&prompt);
+    for (history[prompt.len..], prompt.len..) |token, position| {
+        result.largest_gap = @max(result.largest_gap, std.mem.max(f32, scores) - scores[token]);
+        if (position < context) scores = try check.process(&.{token});
+    }
+    return result;
+}
+
+test "a draft model only proposes: every token is one that the model would choose itself" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var diag: zlama.Diagnostic = .{};
+    errdefer std.debug.print("{s}\n", .{diag.message()});
+    // Q6_K takes the kernels of our own on Metal, and Q4_K those of MLX.
+    inline for (.{ .{ "mistral3", .q4_k, 12 }, .{ "qwen3", .q6_k, 14 } }) |case| {
+        const family, const format, const id = case;
+        var model = try random_model.load(arena.allocator(), family, format, id, 3, &diag);
+        defer model.deinit();
+        var other = try random_model.load(arena.allocator(), family, format, id, 4, &diag);
+        defer other.deinit();
+        for ([_]zlama.mlx.Precision{ .f32, .f16 }) |precision| {
+            var engine: zlama.mlx.Engine = try .init(gpa, &model, precision, &diag);
+            defer engine.deinit();
+            var other_engine: zlama.mlx.Engine = try .init(gpa, &other, precision, &diag);
+            defer other_engine.deinit();
+
+            // Without a draft model, every token is the best one.
+            try std.testing.expectEqual(0, (try generateWithDraft(&engine, null, 0, &diag)).largest_gap);
+            // The scores of a batch differ from those of single tokens by rounding, so a token can
+            // be chosen that is not the best one by that much. The largest scores are about 2, and
+            // the largest gaps seen are GAP_F32 in F32 and GAP_F16 in F16.
+            const limit: f32 = switch (precision) {
+                .f32 => 1.0,
+                .f16 => 1.0,
+            };
+            for ([_]u32{ 1, 5 }) |proposals| {
+                // The same model proposes good tokens. A model with other weights proposes mostly bad ones.
+                const same = try generateWithDraft(&engine, &engine, proposals, &diag);
+                const bad = try generateWithDraft(&engine, &other_engine, proposals, &diag);
+                errdefer std.debug.print("{s} {t} {t}, {d} proposals: gaps {d} and {d}, accepted {d} of {d} and {d} of {d}\n", .{
+                    family, format, precision, proposals, same.largest_gap, bad.largest_gap, same.accepted, same.proposed, bad.accepted, bad.proposed,
+                });
+                if (std.c.getenv("ZLAMA_PRINT_GAPS") != null) std.debug.print("GAPS {s} {t} {t} {d}: {d} {d}, {d}/{d} {d}/{d}\n", .{ family, format, precision, proposals, same.largest_gap, bad.largest_gap, same.accepted, same.proposed, bad.accepted, bad.proposed });
+                try std.testing.expect(same.largest_gap <= limit and bad.largest_gap <= limit);
+                try std.testing.expect(same.accepted * 10 >= same.proposed * 9 and same.accepted > 0);
+                try std.testing.expect(bad.accepted * 2 < bad.proposed);
+            }
+        }
+    }
 }

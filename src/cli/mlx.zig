@@ -17,10 +17,15 @@ pub fn missing(diag: *Diagnostic) args.ExitCode {
 }
 
 /// F16 is the default because it halves the memory traffic of everything but the weights.
-pub fn open(gpa: std.mem.Allocator, model: *const Model, precision: ?args.MlxPrecision, diag: *Diagnostic) backend.Error!backend.Engine {
-    const engine: backend.Engine = try .init(gpa, model, switch (precision orelse .f16) {
+pub fn init(gpa: std.mem.Allocator, model: *const Model, precision: ?args.MlxPrecision, diag: *Diagnostic) backend.Error!backend.Engine {
+    return .init(gpa, model, switch (precision orelse .f16) {
         inline else => |p| @field(backend.Precision, @tagName(p)),
     }, diag);
+}
+
+/// Like `init`, and tells what does the calculations.
+pub fn open(gpa: std.mem.Allocator, model: *const Model, precision: ?args.MlxPrecision, diag: *Diagnostic) backend.Error!backend.Engine {
+    const engine = try init(gpa, model, precision, diag);
     std.debug.print("backend: MLX on {s}, {t}, {d:.2} GiB of weights\n\n", .{
         engine.deviceName(), engine.precision, gib(backend.Engine.weightBytes(model, engine.precision, engine.on_gpu)),
     });

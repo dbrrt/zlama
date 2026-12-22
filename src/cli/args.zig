@@ -98,8 +98,6 @@ pub const Generate = struct {
             return diag.fail(error.Usage, "--system requires --chat", .{});
         if (g.draft_model == null and (g.draft_tokens != null or g.draft_min_probability != null))
             return diag.fail(error.Usage, "--draft-tokens and --draft-min-probability require --draft-model", .{});
-        if (g.draft_model != null and g.backend == .mlx)
-            return diag.fail(error.Usage, "--draft-model does not work with --backend mlx yet", .{});
     }
 };
 
@@ -297,10 +295,6 @@ test "wrong use is explained" {
     try expectUsageError(
         "--draft-tokens and --draft-min-probability require --draft-model",
         &.{ "generate", "-m", "x", "-p", "a", "--draft-tokens", "4" },
-    );
-    try expectUsageError(
-        "--draft-model does not work with --backend mlx yet",
-        &.{ "generate", "-m", "x", "-p", "a", "--draft-model", "y", "--backend", "mlx" },
     );
     try expectUsageError(
         "--prompt-tokens and --gen-tokens are both 0",
