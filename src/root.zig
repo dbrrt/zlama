@@ -2,6 +2,7 @@
 
 pub const args = @import("cli/args.zig");
 pub const generate = @import("cli/generate.zig");
+pub const bench = @import("cli/bench.zig");
 pub const verify = @import("cli/verify.zig");
 pub const formats = @import("kernels/formats.zig");
 pub const kernels = @import("kernels/kernels.zig");

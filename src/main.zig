@@ -64,6 +64,11 @@ fn run(init: std.process.Init) !args.ExitCode {
             if (diag.message().len > 0) std.debug.print("error: {s}\n", .{diag.message()});
             return code;
         },
+        .bench => |options| {
+            const code = try withModel(init, options, &diag, zlama.bench.run);
+            if (diag.message().len > 0) std.debug.print("error: {s}\n", .{diag.message()});
+            return code;
+        },
         .verify => |options| {
             if (zlama.verify.modelIsMissing(init.io, options.model)) {
                 std.debug.print("skipped: the model file {f} is missing\n", .{Diagnostic.quoted(options.model)});
@@ -72,12 +77,6 @@ fn run(init: std.process.Init) !args.ExitCode {
             const code = try withModel(init, options, &diag, zlama.verify.run);
             if (diag.message().len > 0) std.debug.print("error: {s}\n", .{diag.message()});
             return code;
-        },
-        .bench => |options| {
-            const code = try withModel(init, options, &diag, notImplemented);
-            if (code != .success) std.debug.print("error: {s}\n", .{diag.message()});
-            std.debug.print("error: 'bench' is not implemented yet\n", .{});
-            return .failure;
         },
     }
     return .success;
@@ -104,7 +103,9 @@ fn withModel(init: std.process.Init, options: anytype, diag: *Diagnostic, comman
         "model: {d} layers, width {d}, {d} heads ({d} key/value), {d} tokens, {d} tensors, {d:.2} GiB\n\n",
         .{ s.layers, s.width, s.heads, s.kv_heads, s.vocabulary, model.file.tensors.count(), zlama.session.gib(model.weightBytes()) },
     );
-    return command(init.io, init.gpa, options, &model, diag) catch |err| switch (err) {
+    // Not every command can fail in all the ways that are handled here.
+    const result: anyerror!args.ExitCode = command(init.io, init.gpa, options, &model, diag);
+    return result catch |err| switch (err) {
         error.MalformedModel, error.UnsupportedModel, error.OutOfMemory => |e| modelError(e, diag),
         else => return err,
     };

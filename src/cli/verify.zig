@@ -23,6 +23,8 @@ const Header = struct {
     model_sha256: []const u8,
     top_k: u32,
     near_tie_tolerance: f32,
+    /// The largest accepted root mean square of the score differences.
+    score_difference_limit: f32,
 };
 
 const Prompt = struct {
@@ -32,6 +34,9 @@ const Prompt = struct {
     prompt_tokens: []const Token,
     output_tokens: []const Token,
     top: []const []const Candidate,
+    /// For each candidate, the smallest distance to the best score in any of the reference's
+    /// equivalent calculations.
+    gaps: []const []const f32,
 };
 
 pub const Reference = struct {
@@ -47,9 +52,9 @@ pub const Reference = struct {
         while (lines.next()) |line| {
             const prompt = try std.json.parseFromSliceLeaky(Prompt, arena, line, .{});
             if (prompt.prompt_tokens.len == 0 or prompt.output_tokens.len == 0 or
-                prompt.top.len != prompt.output_tokens.len) return error.InconsistentReference;
-            for (prompt.top, prompt.output_tokens) |top, output| {
-                if (top.len == 0 or top[0][0] != output) return error.InconsistentReference;
+                prompt.top.len != prompt.output_tokens.len or prompt.gaps.len != prompt.top.len) return error.InconsistentReference;
+            for (prompt.top, prompt.gaps, prompt.output_tokens) |top, gaps, output| {
+                if (top.len == 0 or gaps.len != top.len or top[0][0] != output) return error.InconsistentReference;
             }
             try prompts.append(arena, prompt);
         }
@@ -60,11 +65,13 @@ pub const Reference = struct {
 
 pub const Outcome = enum { match, near_tie, mismatch };
 
-/// Judges zlama's choice against the reference's candidates, which are sorted by score.
-pub fn judge(top: []const Candidate, choice: Token, tolerance: f32) Outcome {
+/// Judges zlama's choice against the reference's candidates, the first of which is its own choice.
+pub fn judge(top: []const Candidate, gaps: []const f32, choice: Token, tolerance: f32) Outcome {
     if (choice == top[0][0]) return .match;
-    const score = referenceScore(top, choice) orelse return .mismatch;
-    return if (top[0][1] - score <= tolerance) .near_tie else .mismatch;
+    for (top, gaps) |candidate, gap| {
+        if (candidate[0] == choice) return if (gap <= tolerance) .near_tie else .mismatch;
+    }
+    return .mismatch;
 }
 
 fn referenceScore(top: []const Candidate, token: Token) ?f32 {
@@ -122,20 +129,22 @@ pub fn run(
         total.add(result);
         try out.flush();
     }
+    const difference = total.scoreDifference();
+    const limit = reference.header.score_difference_limit;
+    const failed = total.failed() or difference > limit;
     try out.print("\n{s}: {d} prompts, {d} positions, {d} mismatches, {d} near-ties, {d} tokenisation differences\n", .{
-        if (total.failed()) "FAIL" else "PASS",
+        if (failed) "FAIL" else "PASS",
         total.prompts,
         total.positions,
         total.mismatches,
         total.near_ties,
         total.token_differences,
     });
-    try out.print("score differences over the reference's candidates: largest {d:.4}, root mean square {d:.4}\n", .{
-        total.largest_difference,
-        @sqrt(total.squared_differences / @as(f64, @floatFromInt(@max(1, total.compared_scores)))),
+    try out.print("score differences over the reference's candidates: root mean square {d:.3} (limit {d:.3}{s}), largest {d:.2}\n", .{
+        difference, limit, if (difference > limit) ", EXCEEDED" else "", total.largest_difference,
     });
     try out.flush();
-    return if (total.failed()) .mismatch else .success;
+    return if (failed) .mismatch else .success;
 }
 
 const Totals = struct {
@@ -156,6 +165,10 @@ const Totals = struct {
                 to.* = @max(to.*, from);
             } else to.* += from;
         }
+    }
+
+    fn scoreDifference(total: Totals) f64 {
+        return @sqrt(total.squared_differences / @as(f64, @floatFromInt(@max(1, total.compared_scores))));
     }
 
     fn failed(total: Totals) bool {
@@ -184,7 +197,7 @@ fn checkPrompt(
 
     // The reference's own tokens are used from here on, so one difference does not hide others.
     var scores = try s.process(prompt.prompt_tokens);
-    for (prompt.output_tokens, prompt.top, 0..) |expected, top, i| {
+    for (prompt.output_tokens, prompt.top, prompt.gaps, 0..) |expected, top, gaps, i| {
         if (i > 0) scores = try s.process(prompt.output_tokens[i - 1 ..][0..1]);
         for (top) |candidate| {
             if (candidate[0] >= scores.len) return error.InconsistentReference;
@@ -194,7 +207,7 @@ fn checkPrompt(
             result.largest_difference = @max(result.largest_difference, difference);
         }
         const choice = session.greedy(scores);
-        const outcome = judge(top, choice, tolerance);
+        const outcome = judge(top, gaps, choice, tolerance);
         switch (outcome) {
             .match => continue,
             .near_tie => result.near_ties += 1,
@@ -245,8 +258,8 @@ pub fn modelIsMissing(io: std.Io, path: []const u8) bool {
 }
 
 const example =
-    \\{"format": 1, "llama_cpp_commit": "c", "model_name": "m", "model_sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "top_k": 3, "near_tie_tolerance": 0.25}
-    \\{"id": "a", "text": "x", "parse_special": false, "prompt_tokens": [5], "output_tokens": [7, 8], "top": [[[7, 2.0], [9, 1.75], [4, 1.5]], [[8, 1.0], [7, 0.5], [6, 0.0]]]}
+    \\{"format": 1, "llama_cpp_commit": "c", "model_name": "m", "model_sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "top_k": 3, "near_tie_tolerance": 0.25, "score_difference_limit": 0.5}
+    \\{"id": "a", "text": "x", "parse_special": false, "prompt_tokens": [5], "output_tokens": [7, 8], "top": [[[7, 2.0], [9, 1.75], [4, 1.5]], [[8, 1.0], [7, 0.5], [6, 0.0]]], "gaps": [[0, 0.25, 0.5], [0, 0.125, 1.0]]}
 ;
 
 test "judging choices" {
@@ -254,15 +267,18 @@ test "judging choices" {
     defer arena.deinit();
     const reference: Reference = try .parse(arena.allocator(), example);
     const top = reference.prompts[0].top[0];
+    const gaps = reference.prompts[0].gaps[0];
     const tolerance = reference.header.near_tie_tolerance;
-    try std.testing.expectEqual(.match, judge(top, 7, tolerance));
+    try std.testing.expectEqual(.match, judge(top, gaps, 7, tolerance));
     // Exactly at the tolerance, and beyond it
-    try std.testing.expectEqual(.near_tie, judge(top, 9, tolerance));
-    try std.testing.expectEqual(.mismatch, judge(top, 4, tolerance));
+    try std.testing.expectEqual(.near_tie, judge(top, gaps, 9, tolerance));
+    try std.testing.expectEqual(.mismatch, judge(top, gaps, 4, tolerance));
     // Outside the listed scores, however large the tolerance
-    try std.testing.expectEqual(.mismatch, judge(top, 100, 1000));
+    try std.testing.expectEqual(.mismatch, judge(top, gaps, 100, 1000));
+    // Where the reference itself is unsure, its smallest gap counts and not the one in `top`
+    try std.testing.expectEqual(.near_tie, judge(reference.prompts[0].top[1], reference.prompts[0].gaps[1], 7, tolerance));
     // A tolerance of zero still accepts equal scores
-    try std.testing.expectEqual(.near_tie, judge(&.{ .{ 1, 3 }, .{ 2, 3 } }, 2, 0));
+    try std.testing.expectEqual(.near_tie, judge(&.{ .{ 1, 3 }, .{ 2, 3 } }, &.{ 0, 0 }, 2, 0));
 }
 
 test "reference files are checked" {
@@ -290,6 +306,7 @@ test "token differences and failure" {
     try std.testing.expect(!(Totals{ .near_ties = 1 }).failed());
     try std.testing.expect((Totals{ .mismatches = 1 }).failed());
     try std.testing.expect((Totals{ .token_differences = 1 }).failed());
+    try std.testing.expectApproxEqAbs(2, (Totals{ .compared_scores = 3, .squared_differences = 12 }).scoreDifference(), 1e-12);
 }
 
 test "a missing model" {
