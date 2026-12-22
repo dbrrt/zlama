@@ -59,12 +59,14 @@ fn run(init: std.process.Init) !args.ExitCode {
             zlama.build_options.version,
             zlama.build_options.commit,
         }),
-        inline .generate, .bench, .verify => |options, name| {
-            const code = try loadModel(init, options.model, &diag);
-            if (code != .success) {
-                std.debug.print("error: {s}\n", .{diag.message()});
-                return code;
-            }
+        .generate => |options| {
+            const code = try withModel(init, options, &diag, zlama.generate.run);
+            if (diag.message().len > 0) std.debug.print("error: {s}\n", .{diag.message()});
+            return code;
+        },
+        inline .bench, .verify => |options, name| {
+            const code = try withModel(init, options, &diag, notImplemented);
+            if (code != .success) std.debug.print("error: {s}\n", .{diag.message()});
             std.debug.print("error: '{t}' is not implemented yet\n", .{name});
             return .failure;
         },
@@ -72,30 +74,37 @@ fn run(init: std.process.Init) !args.ExitCode {
     return .success;
 }
 
-/// Loads the model and prints a summary to standard error.
-fn loadModel(init: std.process.Init, path: []const u8, diag: *Diagnostic) !args.ExitCode {
-    const file = zlama.gguf.MappedFile.open(init.io, path, diag) catch |err| return switch (err) {
+fn notImplemented(_: std.Io, _: std.mem.Allocator, _: anytype, _: *const zlama.model.Model, _: *Diagnostic) !args.ExitCode {
+    return .success;
+}
+
+/// Loads the model, prints a summary to standard error and runs the command. Failures are
+/// explained in `diag`.
+fn withModel(init: std.process.Init, options: anytype, diag: *Diagnostic, command: anytype) !args.ExitCode {
+    const file = zlama.gguf.MappedFile.open(init.io, options.model, diag) catch |err| return switch (err) {
         error.CannotReadModel => .failure,
         error.MalformedModel => .bad_model,
     };
     defer file.close();
-    var model = zlama.model.Model.load(init.gpa, file.bytes, diag) catch |err| switch (err) {
-        error.MalformedModel, error.UnsupportedModel => return .bad_model,
-        error.OutOfMemory => return diag.fail(args.ExitCode.out_of_memory, "not enough memory to load the model", .{}),
-    };
+    var model = zlama.model.Model.load(init.gpa, file.bytes, diag) catch |err| return modelError(err, diag);
     defer model.deinit();
 
     const s = model.settings;
     std.debug.print(
-        "model: {d} layers, width {d}, {d} heads ({d} key/value), {d} tokens, {d} tensors, {d:.2} GiB\n",
-        .{
-            s.layers,                                                         s.width,
-            s.heads,                                                          s.kv_heads,
-            s.vocabulary,                                                     model.file.tensors.count(),
-            @as(f64, @floatFromInt(model.weightBytes())) / @as(f64, 1 << 30),
-        },
+        "model: {d} layers, width {d}, {d} heads ({d} key/value), {d} tokens, {d} tensors, {d:.2} GiB\n\n",
+        .{ s.layers, s.width, s.heads, s.kv_heads, s.vocabulary, model.file.tensors.count(), zlama.session.gib(model.weightBytes()) },
     );
-    return .success;
+    return command(init.io, init.gpa, options, &model, diag) catch |err| switch (err) {
+        error.MalformedModel, error.UnsupportedModel, error.OutOfMemory => |e| modelError(e, diag),
+        else => return err,
+    };
+}
+
+fn modelError(err: zlama.model.LoadError, diag: *Diagnostic) args.ExitCode {
+    return switch (err) {
+        error.MalformedModel, error.UnsupportedModel => .bad_model,
+        error.OutOfMemory => diag.fail(args.ExitCode.out_of_memory, "there is not enough memory", .{}),
+    };
 }
 
 fn print(io: std.Io, comptime fmt: []const u8, values: anytype) !void {

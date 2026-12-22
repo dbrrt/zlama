@@ -109,7 +109,8 @@ pub const Q6K = extern struct {
     scales: [16]i8,
     d: f16,
 
-    pub fn decode(b: *const Q6K, out: *[256]f32) void {
+    /// The values q - 32.
+    pub fn unpack(b: *const Q6K, out: *[256]i32) void {
         for (out, 0..) |*o, i| {
             // Each half of the block holds four runs of 32 values.
             const half = i / 128;
@@ -118,9 +119,16 @@ pub const Q6K = extern struct {
             const low_byte = b.low[half * 64 + run % 2 * 32 + pos];
             const low = if (run < 2) low_byte & 15 else low_byte >> 4;
             const high = b.high[half * 32 + pos] >> @intCast(run * 2) & 3;
-            const q = @as(i32, low | high << 4) - 32;
+            o.* = @as(i32, low | high << 4) - 32;
+        }
+    }
+
+    pub fn decode(b: *const Q6K, out: *[256]f32) void {
+        var q: [256]i32 = undefined;
+        b.unpack(&q);
+        for (out, q, 0..) |*o, v, i| {
             const scale = @as(f32, b.d) * @as(f32, b.scales[i / 16]);
-            o.* = scale * @as(f32, @floatFromInt(q));
+            o.* = scale * @as(f32, @floatFromInt(v));
         }
     }
 };
