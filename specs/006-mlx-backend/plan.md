@@ -89,6 +89,7 @@ mistakes corrected (edit).
 | Ministral 3 3B | edit | 1.79 (1.76 to 1.84) | 2.01 (1.95 to 2.08) | 1.45 (1.33 to 1.55) | 1.49 (1.31 to 1.67) |
 
 7 is the default with MLX. With 8, a pass has 9 tokens, and Q6_K is unpacked instead of multiplied directly.
+`--lookup-tokens 0` rules out that a proposal changes the output.
 
 **A draft model** (`--draft-model`): Qwen3 0.6B Q8_0 for Qwen3 4B Q4_K_M, with `--lookup-tokens 0`.
 

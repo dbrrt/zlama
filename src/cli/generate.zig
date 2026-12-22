@@ -33,10 +33,9 @@ fn catchInterrupt() void {
 const default_draft_tokens = 4;
 /// In percent. Without a limit, most proposals for prose are wrong and cost more than they save.
 const default_min_probability = 60;
-const default_lookup_tokens = 8;
-/// With the last token, these are as many as the Metal kernels for Q6_K multiply directly
-/// (`max_direct` in src/mlx/q6k.zig). One more is much slower; see specs/006-mlx-backend/plan.md.
-const default_mlx_lookup_tokens = 7;
+/// With the last token, 7 are as many as the Metal kernels for Q6_K multiply directly (`max_direct` in
+/// src/mlx/q6k.zig). One more is much slower; see specs/006-mlx-backend/plan.md.
+const default_lookup_tokens: std.EnumArray(args.Backend, u32) = .init(.{ .cpu = 8, .mlx = 7 });
 
 const StopReason = enum { end, limit, context, interrupted };
 
@@ -79,13 +78,10 @@ pub fn run(
         draft_model.?.is_mapped = true;
         speculative.checkVocabularies(model, &draft_model.?, diag) catch return .bad_model;
     }
+    const lookup_tokens = options.lookup_tokens orelse default_lookup_tokens.get(options.backend);
+    const score_rows = @max(draft_tokens, lookup_tokens) + 1;
     // Both contexts hold the same tokens.
     const draft_context = options.context orelse @min(session.default_context, model.settings.context_limit);
-    const lookup_tokens: u32 = options.lookup_tokens orelse switch (options.backend) {
-        .cpu => default_lookup_tokens,
-        .mlx => default_mlx_lookup_tokens,
-    };
-    const score_rows = @max(draft_tokens, lookup_tokens) + 1;
 
     if (options.backend == .mlx) {
         if (!mlx.available) return mlx.missing(diag);
