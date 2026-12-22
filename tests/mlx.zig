@@ -45,16 +45,17 @@ fn largestDifference(comptime family: []const u8, format: Format, id: u32, preci
     defer engine.deinit();
     var largest: f32 = 0;
     for ([_]u32{ 1, 7, 64 }) |batch| {
-        var s: zlama.mlx.Session = try .init(gpa, &engine, .{ .batch = batch, .score_rows = 5 }, &diag);
+        var s: zlama.mlx.Session = try .init(gpa, &engine, .{ .batch = batch, .score_rows = 9 }, &diag);
         defer s.deinit();
         var turn: usize = 0;
         while (s.position < tokens.len) : (turn += 1) {
             // Prompts of more than one batch, single tokens, and a few tokens with scores for each of
-            // them, as a draft model needs them.
-            const count = @min(tokens.len - s.position, switch (turn % 3) {
+            // them, as proposals need them. 9 is more than the kernels for Q6_K multiply directly.
+            const count = @min(tokens.len - s.position, switch (turn % 4) {
                 0 => batch + 3,
                 1 => 1,
-                else => 4,
+                2 => 4,
+                else => 9,
             });
             const part = tokens[s.position..][0..count];
             const rows = if (count <= s.score_rows) count else 1;
@@ -218,25 +219,26 @@ const Choices = struct {
     largest_gap: f32 = 0,
     proposed: usize = 0,
     accepted: usize = 0,
+    repeats_proposed: usize = 0,
 };
 
-fn generateWithDraft(target: *zlama.mlx.Engine, draft: ?*zlama.mlx.Engine, proposals: u32, diag: *zlama.Diagnostic) !Choices {
+fn generateWithDraft(target: *zlama.mlx.Engine, draft: ?*zlama.mlx.Engine, proposals: u32, lookup: u32, diag: *zlama.Diagnostic) !Choices {
     // Beyond the original context of 32, where Mistral 3 sharpens attention.
     const context = 48;
     const prompt = [_]zlama.tokenizer.Token{ 5, 100, 42, 7, 260 };
     var history: [context + 1]zlama.tokenizer.Token = undefined;
-    var s: zlama.mlx.Session = try .init(gpa, target, .{ .context = context, .score_rows = proposals + 1 }, diag);
+    var s: zlama.mlx.Session = try .init(gpa, target, .{ .context = context, .score_rows = @max(proposals, lookup) + 1 }, diag);
     defer s.deinit();
     var d: ?zlama.mlx.Session = if (draft) |engine| try .init(gpa, engine, .{ .context = context }, diag) else null;
     defer if (d) |*session| session.deinit();
-    var g: Generator = .init(&s, if (d) |*session| .{ .session = session, .proposals = proposals, .min_probability = 0 } else null, &history);
+    var g: Generator = .init(&s, if (d) |*session| .{ .session = session, .proposals = proposals, .min_probability = 0 } else null, lookup, &history);
     _ = try g.start(&prompt);
     while (!g.isFull()) _ = try g.next();
     try std.testing.expectEqual(context + 1, g.len);
 
     var check: zlama.mlx.Session = try .init(gpa, target, .{ .context = context }, diag);
     defer check.deinit();
-    var result: Choices = .{ .proposed = g.proposed, .accepted = g.accepted };
+    var result: Choices = .{ .proposed = g.proposed, .accepted = g.accepted, .repeats_proposed = g.repeats_proposed };
     var scores = try check.process(&prompt);
     for (history[prompt.len..], prompt.len..) |token, position| {
         result.largest_gap = @max(result.largest_gap, std.mem.max(f32, scores) - scores[token]);
@@ -264,7 +266,7 @@ test "a draft model only proposes: every token is one that the model would choos
         defer other_engine.deinit();
 
         // Without a draft model, every token is the best one.
-        try std.testing.expectEqual(0, (try generateWithDraft(&engine, null, 0, &diag)).largest_gap);
+        try std.testing.expectEqual(0, (try generateWithDraft(&engine, null, 0, 0, &diag)).largest_gap);
         // The scores of a batch differ from those of single tokens by rounding, so a token can be
         // chosen that is not the best one by twice that difference. The limits are those of "MLX
         // gives the scores of the exact weights". In this test, no such token has been seen.
@@ -276,7 +278,7 @@ test "a draft model only proposes: every token is one that the model would choos
         const runs = [_]struct { *zlama.mlx.Engine, u32 }{ .{ &engine, 4 }, .{ &other_engine, 2 } };
         for (runs) |run| {
             const draft, const proposals = run;
-            const choices = try generateWithDraft(&engine, draft, proposals, &diag);
+            const choices = try generateWithDraft(&engine, draft, proposals, 0, &diag);
             errdefer std.debug.print("{s} {t} {t}, {d} proposals: gap {d}, accepted {d} of {d}\n", .{
                 family, format, precision, proposals, choices.largest_gap, choices.accepted, choices.proposed,
             });
@@ -285,5 +287,8 @@ test "a draft model only proposes: every token is one that the model would choos
                 try std.testing.expect(choices.accepted > 0 and choices.accepted * 10 >= choices.proposed * 9);
             } else try std.testing.expect(choices.accepted * 2 < choices.proposed);
         }
+        // Proposals from repeats in the text, which `tests/speculative.zig` tests on the CPU.
+        const repeats = try generateWithDraft(&engine, null, 0, 8, &diag);
+        try std.testing.expect(repeats.repeats_proposed > 0 and repeats.largest_gap <= limit);
     }
 }

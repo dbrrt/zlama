@@ -31,6 +31,11 @@ fn catchInterrupt() void {
 }
 
 const default_draft_tokens = 4;
+/// In percent. Without a limit, most proposals for prose are wrong and cost more than they save.
+const default_min_probability = 60;
+const default_lookup_tokens = 8;
+/// With MLX, repeats are only looked up on request, until their effect on Metal is measured.
+const default_mlx_lookup_tokens = 0;
 
 const StopReason = enum { end, limit, context, interrupted };
 
@@ -75,6 +80,11 @@ pub fn run(
     }
     // Both contexts hold the same tokens.
     const draft_context = options.context orelse @min(session.default_context, model.settings.context_limit);
+    const lookup_tokens: u32 = options.lookup_tokens orelse switch (options.backend) {
+        .cpu => default_lookup_tokens,
+        .mlx => default_mlx_lookup_tokens,
+    };
+    const score_rows = @max(draft_tokens, lookup_tokens) + 1;
 
     if (options.backend == .mlx) {
         if (!mlx.available) return mlx.missing(diag);
@@ -85,12 +95,12 @@ pub fn run(
         defer if (draft_engine) |*e| e.deinit();
         if (draft_model) |*m| draft_engine = mlx.init(gpa, m, options.mlx_precision, diag) catch |err| return mlx.exitCode(err);
 
-        var s = Session.init(gpa, &engine, .{ .context = options.context, .score_rows = draft_tokens + 1, .cancel = &interrupted }, diag) catch |err| return mlx.exitCode(err);
+        var s = Session.init(gpa, &engine, .{ .context = options.context, .score_rows = score_rows, .cancel = &interrupted }, diag) catch |err| return mlx.exitCode(err);
         defer s.deinit();
         var draft: ?Session = null;
         defer if (draft) |*d| d.deinit();
         if (draft_engine) |*e| draft = Session.init(gpa, e, .{ .context = draft_context, .cancel = &interrupted }, diag) catch |err| return mlx.exitCode(err);
-        return generateWith(Session, io, gpa, &s, if (draft) |*d| d else null, options, draft_tokens, &vocabulary, prompt.items, diag);
+        return generateWith(Session, io, gpa, &s, if (draft) |*d| d else null, options, draft_tokens, lookup_tokens, &vocabulary, prompt.items, diag);
     }
 
     var engine = runtime.Runtime.init(io, gpa, model, .{
@@ -108,7 +118,7 @@ pub fn run(
     session_options.context = options.context;
     session_options.cancel = &interrupted;
     var draft_options = session_options;
-    session_options.score_rows = draft_tokens + 1;
+    session_options.score_rows = score_rows;
     var required = session.Session.requiredBytes(model, session_options);
     if (draft_model) |*m| {
         draft_options.context = draft_context;
@@ -129,10 +139,11 @@ pub fn run(
         error.ContextTooLarge => .usage,
         error.OutOfMemory => .out_of_memory,
     };
-    return generateWith(session.Session, io, gpa, &s, if (draft) |*d| d else null, options, draft_tokens, &vocabulary, prompt.items, diag);
+    return generateWith(session.Session, io, gpa, &s, if (draft) |*d| d else null, options, draft_tokens, lookup_tokens, &vocabulary, prompt.items, diag);
 }
 
-/// Generates with sessions of any backend. `draft` proposes at most `draft_tokens` tokens at once.
+/// Generates with sessions of any backend. `draft` proposes at most `draft_tokens` tokens at once, and
+/// a repeat in the text at most `lookup_tokens`.
 fn generateWith(
     comptime Session: type,
     io: std.Io,
@@ -141,6 +152,7 @@ fn generateWith(
     draft: ?*Session,
     options: args.Generate,
     draft_tokens: u32,
+    lookup_tokens: u32,
     vocabulary: *const tokenizer.Tokenizer,
     prompt: []const Token,
     diag: *Diagnostic,
@@ -152,10 +164,11 @@ fn generateWith(
     var generator: speculative.GeneratorFor(Session) = .init(s, if (draft) |d| .{
         .session = d,
         .proposals = @min(draft_tokens, s.score_rows - 1),
-        .min_probability = @as(f32, @floatFromInt(options.draft_min_probability orelse 0)) / 100,
-    } else null, history);
+        .min_probability = @as(f32, @floatFromInt(options.draft_min_probability orelse default_min_probability)) / 100,
+    } else null, @min(lookup_tokens, s.score_rows - 1), history);
     const code = try answer(io, &generator, vocabulary, prompt, options.max_tokens);
     if (draft != null) std.debug.print("draft: {d} of {d} proposed tokens accepted\n", .{ generator.accepted, generator.proposed });
+    if (generator.repeats_proposed > 0) std.debug.print("repeats: {d} of {d} proposed tokens accepted\n", .{ generator.repeats_accepted, generator.repeats_proposed });
     return code;
 }
 

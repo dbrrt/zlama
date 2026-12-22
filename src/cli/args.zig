@@ -76,6 +76,7 @@ pub const Generate = struct {
     draft_tokens: ?u32 = null,
     /// In percent.
     draft_min_probability: ?u32 = null,
+    lookup_tokens: ?u32 = null,
 
     const options = common_options ++ [_]Option{
         .{ .short = "-p", .long = "--prompt", .field = "prompt" },
@@ -87,6 +88,7 @@ pub const Generate = struct {
         .{ .long = "--draft-model", .field = "draft_model" },
         .{ .long = "--draft-tokens", .field = "draft_tokens", .max = 32 },
         .{ .long = "--draft-min-probability", .field = "draft_min_probability", .min = 0, .max = 100 },
+        .{ .long = "--lookup-tokens", .field = "lookup_tokens", .min = 0, .max = 32 },
     };
 
     fn check(g: Generate, diag: *Diagnostic) error{Usage}!void {

@@ -31,6 +31,10 @@ error.
 | `--system <text>` | none | System message; requires `--chat` |
 | `-n, --max-tokens <n>` | until the context is full | Token limit |
 | `-c, --context <n>` | smaller of 4096 and the model's limit | Context size in tokens |
+| `--draft-model <file>` | none | Smaller model with the same vocabulary that proposes tokens |
+| `--draft-tokens <n>` | 4 | Most tokens that the draft model proposes at once |
+| `--draft-min-probability <percent>` | 60 | The draft model stops proposing below this probability |
+| `--lookup-tokens <n>` | 8 | Most tokens to propose from a repeat in the text so far; 0 turns this off |
 
 Exactly one of `-p` and `-f` is required. Without `--chat`, the prompt is sent unchanged and special
 tokens in it are recognised, as `llama-completion` does. With `--chat`, special tokens inside the

@@ -12,9 +12,9 @@ const context = 100;
 const prompt = [_]Token{ 5, 100, 42, 7, 260 };
 
 /// Generates until the context is full.
-fn generate(target: *Session, draft: ?Generator.Draft, out: *std.ArrayList(Token)) !Generator {
+fn generate(target: *Session, draft: ?Generator.Draft, lookup: u32, out: *std.ArrayList(Token)) !Generator {
     var history: [context + 1]Token = undefined;
-    var g: Generator = .init(target, draft, &history);
+    var g: Generator = .init(target, draft, lookup, &history);
     try out.append(gpa, try g.start(&prompt));
     while (!g.isFull()) try out.appendSlice(gpa, try g.next());
     g.history = &.{};
@@ -37,7 +37,7 @@ test "a draft model does not change the output" {
     {
         var s: Session = try .init(gpa, &target, kernels, .{ .context = context }, &diag);
         defer s.deinit(gpa);
-        _ = try generate(&s, null, &expected);
+        _ = try generate(&s, null, 0, &expected);
         try std.testing.expectEqual(context - prompt.len + 1, expected.items.len);
     }
     // The same model proposes only good tokens. A model with other weights proposes mostly bad ones.
@@ -48,12 +48,46 @@ test "a draft model does not change the output" {
         defer d.deinit(gpa);
         var actual: std.ArrayList(Token) = .empty;
         defer actual.deinit(gpa);
-        const g = try generate(&s, .{ .session = &d, .proposals = proposals, .min_probability = min_probability }, &actual);
+        const g = try generate(&s, .{ .session = &d, .proposals = proposals, .min_probability = min_probability }, 0, &actual);
         try std.testing.expectEqualSlices(Token, expected.items, actual.items);
         if (model == &target) try std.testing.expectEqual(g.proposed, g.accepted);
         if (model == &target and min_probability == 0) try std.testing.expect(g.accepted > 0);
         if (model == &other and min_probability == 0) try std.testing.expect(g.accepted < g.proposed);
     };
+}
+
+test "proposals from repeats do not change the output" {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var diag: zlama.Diagnostic = .{};
+    errdefer std.debug.print("{s}\n", .{diag.message()});
+    const kernels = &zlama.kernels.Kernels.best;
+    var proposed: usize = 0;
+    var accepted: usize = 0;
+    for (0..6) |seed| {
+        var target = try random_model.load(arena.allocator(), "mistral3", .q4_k, 12, seed, &diag);
+        defer target.deinit();
+        var other = try random_model.load(arena.allocator(), "mistral3", .q4_k, 12, seed + 100, &diag);
+        defer other.deinit();
+        var expected: std.ArrayList(Token) = .empty;
+        defer expected.deinit(gpa);
+        for ([_]u32{ 0, 3, 8 }) |lookup| for ([_]bool{ false, true }) |with_draft| {
+            var s: Session = try .init(gpa, &target, kernels, .{ .context = context, .score_rows = @max(lookup, 4) + 1 }, &diag);
+            defer s.deinit(gpa);
+            var d: Session = try .init(gpa, &other, kernels, .{ .context = context }, &diag);
+            defer d.deinit(gpa);
+            var actual: std.ArrayList(Token) = .empty;
+            defer actual.deinit(gpa);
+            const draft: ?Generator.Draft = if (with_draft) .{ .session = &d, .proposals = 4, .min_probability = 0 } else null;
+            const g = try generate(&s, draft, lookup, &actual);
+            if (expected.items.len == 0) try expected.appendSlice(gpa, actual.items);
+            try std.testing.expectEqualSlices(Token, expected.items, actual.items);
+            proposed += g.repeats_proposed;
+            accepted += g.repeats_accepted;
+        };
+    }
+    // Otherwise this has tested nothing.
+    try std.testing.expect(accepted > 0 and accepted < proposed);
 }
 
 test "models with different vocabularies are refused" {
