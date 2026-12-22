@@ -1,6 +1,7 @@
 //! The layers of Qwen3 and Mistral 3. Works entirely in memory that the session has reserved.
 
 const std = @import("std");
+const Format = @import("kernels/formats.zig").Format;
 const kernels = @import("kernels/kernels.zig");
 const Session = @import("session.zig").Session;
 const Token = @import("tokenizer.zig").Token;
@@ -94,8 +95,16 @@ fn multiply(s: *Session, n: usize, x: []const f32, products: []const Product) vo
 
         fn quantize(c: @This(), begin: usize, end: usize, _: usize) void {
             const cols = c.products[0].matrix.cols;
-            const len = cols / 256;
-            for (begin..end) |i| c.s.kernels.quantizeQ8K(c.x[i * cols ..][0..cols], c.s.quantized[i * len ..][0..len]);
+            for (begin..end) |i| {
+                const values = c.x[i * cols ..][0..cols];
+                if (c.uses(.q8k)) c.s.kernels.quantizeQ8K(values, c.s.quantized[i * (cols / 256) ..][0 .. cols / 256]);
+                if (c.uses(.q8_0)) c.s.kernels.quantizeQ80(values, c.s.quantized_q8_0[i * (cols / 32) ..][0 .. cols / 32]);
+            }
+        }
+
+        fn uses(c: @This(), form: Format.InputForm) bool {
+            for (c.products) |p| if (p.matrix.format.inputForm() == form) return true;
+            return false;
         }
 
         /// Item i is one piece for one block of tokens.
@@ -114,8 +123,7 @@ fn multiply(s: *Session, n: usize, x: []const f32, products: []const Product) vo
                 c.s.kernels.multiplyPiece(
                     m,
                     piece,
-                    c.x.ptr + first * m.cols,
-                    c.s.quantized.ptr + first * (m.cols / 256),
+                    .{ .floats = c.x, .q8k = c.s.quantized, .q8_0 = c.s.quantized_q8_0, .first = first },
                     count,
                     product.out.ptr + first * m.rows,
                 );
@@ -123,14 +131,12 @@ fn multiply(s: *Session, n: usize, x: []const f32, products: []const Product) vo
         }
     };
     var pieces: usize = 0;
-    var quantized = false;
     for (products) |p| {
         std.debug.assert(p.matrix.cols == products[0].matrix.cols and p.out.len >= n * p.matrix.rows);
         pieces += kernels.Kernels.pieces(p.matrix);
-        quantized = quantized or kernels.takesQuantized(p.matrix);
     }
     const work: Work = .{ .s = s, .n = n, .x = x, .products = products, .pieces = pieces };
-    if (quantized) s.forRanges(n, n, 8, work, Work.quantize);
+    if (work.uses(.q8k) or work.uses(.q8_0)) s.forRanges(n, n, 8, work, Work.quantize);
     const items = pieces * (std.math.divCeil(usize, n, Work.block) catch unreachable);
     // Small enough to share work evenly between fast and slow cores, and large enough that
     // claiming pieces costs little.

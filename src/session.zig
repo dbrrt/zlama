@@ -5,6 +5,7 @@ const Diagnostic = @import("Diagnostic.zig");
 const forward = @import("forward.zig");
 const Kernels = @import("kernels/kernels.zig").Kernels;
 const Q8K = @import("kernels/kernels.zig").Q8K;
+const Q8_0 = @import("kernels/kernels.zig").Q8_0;
 const Model = @import("model.zig").Model;
 const Pool = @import("threads.zig").Pool;
 const Runtime = @import("runtime.zig").Runtime;
@@ -67,7 +68,10 @@ pub const Session = struct {
     sin: []f32,
     /// One row for each thread.
     attention_weights: []f32,
+    /// The input of a product in the forms of `Format.InputForm`. Only those that the model
+    /// uses have memory.
     quantized: []Q8K,
+    quantized_q8_0: []Q8_0,
 
     pub const InitError = error{ ContextTooLarge, OutOfMemory };
 
@@ -209,6 +213,7 @@ const Sizes = struct {
     sin: usize,
     attention_weights: usize,
     quantized: usize,
+    quantized_q8_0: usize,
 
     fn init(model: *const Model, context: u32, batch: u32, score_rows: usize, threads: usize) Sizes {
         const c = &model.settings;
@@ -233,7 +238,8 @@ const Sizes = struct {
             .sin = @as(usize, c.head_size / 2) * batch,
             .attention_weights = context * threads,
             // For the longest vector that is multiplied by a quantised matrix.
-            .quantized = @max(width, heads, c.ff_width) / 256 * batch,
+            .quantized = if (model.usesInput(.q8k)) @max(width, heads, c.ff_width) / 256 * batch else 0,
+            .quantized_q8_0 = if (model.usesInput(.q8_0)) @max(width, heads, c.ff_width) / 32 * batch else 0,
         };
     }
 

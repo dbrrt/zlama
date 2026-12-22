@@ -45,6 +45,47 @@ pub fn quantizeQ8K(x: []const f32, out: []Q8K) void {
     }
 }
 
+/// Quantises for products with Q8_0 weights, which use Q8_0 on both sides.
+pub fn quantizeQ80(x: []const f32, out: []formats.Q8_0) void {
+    std.debug.assert(x.len == out.len * 32);
+    for (out, 0..) |*block, b| {
+        const values = x[b * 32 ..][0..32];
+        var largest: f32 = 0;
+        for (values) |v| largest = @max(largest, @abs(v));
+        block.d = @floatCast(largest / 127);
+        const inverse = if (largest == 0) 0 else 127 / largest;
+        for (&block.q, values) |*q, v| q.* = @intCast(nearest(v * inverse));
+    }
+}
+
+pub fn dotQ80(weights: []const formats.Q8_0, x: []const formats.Q8_0) f32 {
+    var total: f32 = 0;
+    for (weights, x) |*w, *a| {
+        var sum: i32 = 0;
+        for (w.q, a.q) |qw, qa| sum += @as(i32, qw) * qa;
+        total += @as(f32, @floatFromInt(sum)) * (@as(f32, w.d) * @as(f32, a.d));
+    }
+    return total;
+}
+
+pub fn dotQ5K(weights: []const formats.Q5K, x: []const Q8K) f32 {
+    var total: f32 = 0;
+    for (weights, x) |*w, *a| {
+        var sum: i32 = 0;
+        var min_sum: i32 = 0;
+        for (0..8) |g| {
+            var group: i32 = 0;
+            for (g * 32..(g + 1) * 32) |column| group += @as(i32, w.value(column)) * a.q[column];
+            const sm = w.scaleMin(@intCast(g));
+            sum += @as(i32, sm.scale) * group;
+            min_sum += @as(i32, sm.min) * (@as(i32, a.sums[2 * g]) + a.sums[2 * g + 1]);
+        }
+        total += a.d * @as(f32, w.d) * @as(f32, @floatFromInt(sum));
+        total -= a.d * @as(f32, w.dmin) * @as(f32, @floatFromInt(min_sum));
+    }
+    return total;
+}
+
 pub fn dotQ4K(weights: []const formats.Q4K, x: []const Q8K) f32 {
     var total: f32 = 0;
     for (weights, x) |*w, *a| {
@@ -284,7 +325,7 @@ test "quantised products equal products of the decoded values" {
     var a: [2]Q8K = undefined;
     quantizeQ8K(&x, &a);
 
-    inline for (.{ formats.Q4K, formats.Q6K }, .{ dotQ4K, dotQ6K }) |Block, dot| {
+    inline for (.{ formats.Q4K, formats.Q5K, formats.Q6K }, .{ dotQ4K, dotQ5K, dotQ6K }) |Block, dot| {
         var weights: [2]Block = undefined;
         for (&weights) |*w| w.* = randomBlock(Block, random);
         var expected: f64 = 0;
@@ -295,6 +336,21 @@ test "quantised products equal products of the decoded values" {
         }
         try expectApprox(@as(f32, @floatCast(expected)), dot(&weights, &a), 1e-3);
     }
+}
+
+test "Q8_0 activations and products" {
+    var x: [64]f32 = @splat(0);
+    x[0] = 2;
+    x[1] = -2;
+    x[2] = 1;
+    var a: [2]formats.Q8_0 = undefined;
+    quantizeQ80(&x, &a);
+    try expectEqual(@as(f16, 2.0 / 127.0), a[0].d);
+    try expectEqual([4]i8{ 127, -127, 64, 0 }, a[0].q[0..4].*); // 63.5 rounds to the even neighbour
+    try expectEqual(formats.Q8_0{ .d = 0, .q = @splat(0) }, a[1]);
+
+    const w: [2]formats.Q8_0 = .{ .{ .d = 0.5, .q = @splat(-128) }, .{ .d = 1, .q = @splat(1) } };
+    try expectApprox(-128 * 64 * 0.5 * 2.0 / 127.0, dotQ80(&w, &a), 0.05);
 }
 
 test "small products" {

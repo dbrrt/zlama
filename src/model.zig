@@ -10,7 +10,7 @@ const quoted = Diagnostic.quoted;
 pub const LoadError = gguf.ParseError;
 
 /// Formats that the kernels can compute with.
-pub const supported_formats = [_]Format{ .f32, .q4_k, .q6_k };
+pub const supported_formats = [_]Format{ .f32, .q8_0, .q4_k, .q5_k, .q6_k };
 
 /// Model families, named as in GGUF files.
 pub const Architecture = enum {
@@ -303,6 +303,12 @@ pub const Model = struct {
     pub fn deinit(m: *Model) void {
         m.file.deinit();
         m.* = undefined;
+    }
+
+    /// Whether a product with one of the tensors could need this form of input.
+    pub fn usesInput(m: *const Model, form: Format.InputForm) bool {
+        for (m.file.tensors.values()) |t| if (t.format.?.inputForm() == form) return true;
+        return false;
     }
 
     /// Total size of the tensors in bytes.

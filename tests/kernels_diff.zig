@@ -87,13 +87,13 @@ test "packed and stored weights give equal products" {
         try randomActivations(&x, false);
         var expected: [3 * rows]f32 = undefined;
         var actual: [3 * rows]f32 = undefined;
-        for (0..2) |piece| scalar.multiplyPiece(m, piece, undefined, &x, 3, &expected);
+        for (0..2) |piece| scalar.multiplyPiece(m, piece, .{ .q8k = &x }, 3, &expected);
 
         const groups = try gpa.alignedAlloc(u8, .@"32", pack.packedBytes(m));
         defer gpa.free(groups);
         pack.packGroups(m, groups, 0, 1);
         m.groups = groups;
-        for (0..2) |piece| best.multiplyPiece(m, piece, undefined, &x, 3, &actual);
+        for (0..2) |piece| best.multiplyPiece(m, piece, .{ .q8k = &x }, 3, &actual);
         try std.testing.expectEqualSlices(f32, &expected, &actual);
     }
 }

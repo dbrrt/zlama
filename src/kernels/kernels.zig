@@ -11,13 +11,26 @@ const PositionScaling = @import("../model.zig").PositionScaling;
 const scalar_versions = @import("scalar.zig");
 const x86 = @import("x86.zig");
 pub const Q8K = scalar_versions.Q8K;
+pub const Q8_0 = formats.Q8_0;
+
+/// Rows of input for products. The quantised forms hold the same rows, for matrices that need them.
+pub const Input = struct {
+    floats: []const f32 = &.{},
+    q8k: []const Q8K = &.{},
+    q8_0: []const Q8_0 = &.{},
+    /// The row to begin with.
+    first: usize = 0,
+};
 
 pub const Kernels = struct {
     /// Whether matrices should be packed for these kernels.
     use_packed: bool,
 
     quantizeQ8K: *const fn (x: []const f32, out: []Q8K) void,
+    quantizeQ80: *const fn (x: []const f32, out: []Q8_0) void,
+    dotQ80: *const fn (weights: []const Q8_0, x: []const Q8_0) f32,
     dotQ4K: *const fn (weights: []const formats.Q4K, x: []const Q8K) f32,
+    dotQ5K: *const fn (weights: []const formats.Q5K, x: []const Q8K) f32,
     dotQ6K: *const fn (weights: []const formats.Q6K, x: []const Q8K) f32,
     packedQ4K: *const fn (blocks: []const pack.Q4Kx8, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void,
     packedQ6K: *const fn (blocks: []const pack.Q6Kx8, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void,
@@ -58,14 +71,12 @@ pub const Kernels = struct {
     }
 
     /// Multiplies one piece (up to 8 rows) of `matrix` with each of `count` input rows. The results
-    /// for input row i are at `out[i * matrix.rows]`. `quantized` holds the same rows as `x`, and is
-    /// used for quantised matrices.
+    /// for input row i are at `out[i * matrix.rows]`.
     pub fn multiplyPiece(
         k: *const Kernels,
         matrix: Matrix,
         piece: usize,
-        x: [*]const f32,
-        quantized: [*]const Q8K,
+        x: Input,
         count: usize,
         out: [*]f32,
     ) void {
@@ -73,23 +84,33 @@ pub const Kernels = struct {
         const last = @min(first + pack.rows_per_group, matrix.rows);
         switch (matrix.format) {
             .f32 => for (0..count) |i| for (first..last) |row| {
-                out[i * matrix.rows + row] = k.dotF32(matrix.blocks(f32, row), x[i * matrix.cols ..][0..matrix.cols]);
+                out[i * matrix.rows + row] = k.dotF32(matrix.blocks(f32, row), x.floats[(x.first + i) * matrix.cols ..][0..matrix.cols]);
             },
-            inline .q4_k, .q6_k => |format| {
-                if (matrix.groups != null and last - first == pack.rows_per_group) {
-                    const blocks = pack.groupBlocks(pack.Packed(format).?, matrix, piece);
-                    const multiply = if (format == .q4_k) k.packedQ4K else k.packedQ6K;
-                    return multiply(blocks, quantized, count, out + first, matrix.rows);
-                }
-                const Block = pack.Packed(format).?.Source;
-                const dot = if (format == .q4_k) k.dotQ4K else k.dotQ6K;
-                const len = matrix.cols / 256;
+            inline .q8_0, .q4_k, .q5_k, .q6_k => |format| {
+                const all = if (format == .q8_0) x.q8_0 else x.q8k;
+                const len = matrix.cols / if (format == .q8_0) 32 else 256;
+                const quantized = all[x.first * len ..][0 .. count * len];
+                if (comptime pack.Packed(format)) |P| if (matrix.groups != null and last - first == pack.rows_per_group) {
+                    const multiply = switch (format) {
+                        .q4_k => k.packedQ4K,
+                        .q6_k => k.packedQ6K,
+                        else => comptime unreachable,
+                    };
+                    return multiply(pack.groupBlocks(P, matrix, piece), quantized.ptr, count, out + first, matrix.rows);
+                };
+                const dot = switch (format) {
+                    .q8_0 => k.dotQ80,
+                    .q4_k => k.dotQ4K,
+                    .q5_k => k.dotQ5K,
+                    .q6_k => k.dotQ6K,
+                    else => comptime unreachable,
+                };
                 for (0..count) |i| for (first..last) |row| {
-                    out[i * matrix.rows + row] = dot(matrix.blocks(Block, row), quantized[i * len ..][0..len]);
+                    out[i * matrix.rows + row] = dot(matrix.blocks(format.Block(), row), quantized[i * len ..][0..len]);
                 };
             },
             // Rejected when the model is loaded.
-            .f16, .q8_0 => unreachable,
+            .f16 => unreachable,
         }
     }
 };
@@ -99,15 +120,10 @@ pub fn decodeRow(matrix: Matrix, row: usize, out: []f32) void {
     std.debug.assert(out.len == matrix.cols);
     switch (matrix.format) {
         .f32 => @memcpy(out, matrix.blocks(f32, row)),
-        inline .q4_k, .q6_k => |format| {
-            const Block = pack.Packed(format).?.Source;
-            for (matrix.blocks(Block, row), 0..) |*block, b| block.decode(out[b * 256 ..][0..256]);
+        inline .q8_0, .q4_k, .q5_k, .q6_k => |format| {
+            const len = comptime format.blockLen();
+            for (matrix.blocks(format.Block(), row), 0..) |*block, b| block.decode(out[b * len ..][0..len]);
         },
-        .f16, .q8_0 => unreachable,
+        .f16 => unreachable,
     }
-}
-
-/// Whether products with this matrix use quantised input.
-pub fn takesQuantized(matrix: Matrix) bool {
-    return matrix.format != .f32;
 }

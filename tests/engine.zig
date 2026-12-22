@@ -96,7 +96,14 @@ fn randomise(model: *const zlama.model.Model, seed: u64) void {
             .q6_k => for (std.mem.bytesAsSlice(formats.Q6K, @as([]align(2) u8, @alignCast(data)))) |*b| {
                 b.d = 2e-5;
             },
-            else => unreachable,
+            .q5_k => for (std.mem.bytesAsSlice(formats.Q5K, @as([]align(2) u8, @alignCast(data)))) |*b| {
+                b.d = 5e-5;
+                b.dmin = 7.5e-4;
+            },
+            .q8_0 => for (std.mem.bytesAsSlice(formats.Q8_0, @as([]align(2) u8, @alignCast(data)))) |*b| {
+                b.d = 6e-4;
+            },
+            .f16 => unreachable,
         }
     }
 }
@@ -147,7 +154,34 @@ fn compare(comptime family: []const u8, format: formats.Format, format_id: u32) 
 }
 
 test "threads, batches and fast kernels do not change the scores" {
-    try compare("qwen3", .q4_k, 12);
-    try compare("mistral3", .q4_k, 12);
-    try compare("mistral3", .q6_k, 14);
+    const Case = struct { family: enum { qwen3, mistral3 }, format: formats.Format, id: u32 };
+    const cases = [_]Case{
+        .{ .family = .qwen3, .format = .q4_k, .id = 12 },
+        .{ .family = .mistral3, .format = .q4_k, .id = 12 },
+        .{ .family = .mistral3, .format = .q5_k, .id = 13 },
+        .{ .family = .mistral3, .format = .q6_k, .id = 14 },
+        .{ .family = .mistral3, .format = .q8_0, .id = 8 },
+    };
+    // The cases are independent, so they run at the same time.
+    const Run = struct {
+        fn run(case: Case, result: *anyerror!void) void {
+            result.* = switch (case.family) {
+                inline else => |family| compare(@tagName(family), case.format, case.id),
+            };
+        }
+    };
+    var results: [cases.len]anyerror!void = @splat({});
+    var threads: [cases.len]std.Thread = undefined;
+    var started: usize = 0;
+    defer for (threads[0..started]) |t| t.join();
+    for (cases, &threads, &results) |case, *t, *result| {
+        t.* = try .spawn(.{}, Run.run, .{ case, result });
+        started += 1;
+    }
+    for (threads[0..started]) |t| t.join();
+    started = 0;
+    for (cases, results) |case, result| result catch |err| {
+        std.debug.print("failed: {t} {t}\n", .{ case.family, case.format });
+        return err;
+    };
 }
