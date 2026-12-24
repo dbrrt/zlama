@@ -26,3 +26,6 @@ perf.data*
 *.swp
 .DS_Store
 .claude/settings.local.json
+
+# Feature specs and the roadmap stay local
+/specs/
