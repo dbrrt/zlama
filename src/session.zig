@@ -66,7 +66,7 @@ pub const Session = struct {
     up: []f32,
     cos: []f32,
     sin: []f32,
-    /// One row for each thread.
+    /// Rows of the context's size: for each thread, one for each token that it handles at once.
     attention_weights: []f32,
     /// The input of a product in the forms of `Format.InputForm`. Only those that the model
     /// uses have memory.
@@ -233,7 +233,7 @@ const Sizes = struct {
             .up = @as(usize, c.ff_width) * batch,
             .cos = @as(usize, c.head_size / 2) * batch,
             .sin = @as(usize, c.head_size / 2) * batch,
-            .attention_weights = context * threads,
+            .attention_weights = @as(usize, context) * threads * @min(batch, forward.Heads.group),
             // For the longest vector that is multiplied by a quantised matrix.
             .quantized = if (model.usesInput(.q8k)) @max(width, heads, c.ff_width) / 256 * batch else 0,
             .quantized_q8_0 = if (model.usesInput(.q8_0)) @max(width, heads, c.ff_width) / 32 * batch else 0,

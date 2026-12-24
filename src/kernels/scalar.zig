@@ -14,6 +14,23 @@ pub const Q8K = struct {
     q: [256]i8,
     /// Sums of 16 values each. They let the products correct for a constant offset in the weights.
     sums: [16]i16,
+    /// The sum of each 8 values times -32, which centres the products with Q6_K weights. The last
+    /// place is not used: it lets the fast kernels read two values at once.
+    centres: [33]i16,
+
+    pub const zero: Q8K = .{ .d = 0, .q = @splat(0), .sums = @splat(0), .centres = @splat(0) };
+};
+
+/// Several rows of numbers that begin `stride` places apart.
+pub const Rows = struct {
+    data: [*]f32,
+    stride: usize,
+    count: usize,
+
+    pub fn row(r: Rows, i: usize, size: usize) []f32 {
+        std.debug.assert(i < r.count);
+        return r.data[i * r.stride ..][0..size];
+    }
 };
 
 /// 32 activation values, for products with Q8_0 weights: value = d * q.
@@ -41,7 +58,7 @@ pub fn quantizeQ8K(x: []const f32, out: []Q8K) void {
             largest = v;
         };
         if (largest == 0) {
-            block.* = .{ .d = 0, .q = @splat(0), .sums = @splat(0) };
+            block.* = .zero;
             continue;
         }
         const inverse = -127.0 / largest;
@@ -50,6 +67,13 @@ pub fn quantizeQ8K(x: []const f32, out: []Q8K) void {
             sum.* = 0;
             for (block.q[i * 16 ..][0..16]) |q| sum.* += q;
         }
+        for (block.centres[0..32], 0..) |*centre, i| {
+            var sum: i16 = 0;
+            for (block.q[i * 8 ..][0..8]) |q| sum += q;
+            // Only damaged values, which can give -128, do not fit.
+            centre.* = sum *% -32;
+        }
+        block.centres[32] = 0;
         block.d = 1 / inverse;
     }
 }
@@ -204,21 +228,26 @@ pub fn packedQ6K(blocks: []const pack.Q6Kx8, x: [*]const Q8K, rows: usize, out: 
     };
 }
 
-/// out[i] = scale * (key i . query). The keys lie one after another.
-pub fn dotKeys(keys: []const f16, query: []const f32, scale: f32, out: []f32) void {
-    for (out, 0..) |*o, i| {
-        var sum: f64 = 0;
-        for (keys[i * query.len ..][0..query.len], query) |k, q| sum += @as(f64, @as(f32, k) * q);
-        o.* = scale * @as(f32, @floatCast(sum));
+/// out[i] = scale * (key i . query), for each query. The keys lie one after another and have `size`
+/// values. The result for a query does not depend on the others.
+pub fn dotKeys(keys: []const f16, size: usize, queries: Rows, scale: f32, out: Rows) void {
+    const positions = keys.len / size;
+    for (0..queries.count) |r| {
+        for (out.row(r, positions), 0..) |*o, i| {
+            var sum: f64 = 0;
+            for (keys[i * size ..][0..size], queries.row(r, size)) |k, q| sum += @as(f64, @as(f32, k) * q);
+            o.* = scale * @as(f32, @floatCast(sum));
+        }
     }
 }
 
-/// out = the sum of weight i * value i. The values lie one after another.
-pub fn mixValues(values: []const f16, weights: []const f32, out: []f32) void {
-    @memset(out, 0);
-    for (weights, 0..) |w, i| {
-        for (out, values[i * out.len ..][0..out.len]) |*o, v| o.* += w * @as(f32, v);
-    }
+/// out += the sum of weight i * value i, for each row of weights. The values lie one after another and
+/// have `size` numbers. The result for a row does not depend on the others.
+pub fn mixValues(values: []const f16, size: usize, weights: Rows, out: Rows) void {
+    const positions = values.len / size;
+    for (0..weights.count) |r| for (weights.row(r, positions), 0..) |w, i| {
+        for (out.row(r, size), values[i * size ..][0..size]) |*o, v| o.* += w * @as(f32, v);
+    };
 }
 
 pub fn toF16(x: []const f32, out: []f16) void {
@@ -356,7 +385,8 @@ test "activation quantisation" {
     try expectEqual(32, out[0].q[17]); // 31.75
     try expectEqual(-127 + 64, out[0].sums[0]);
     try expectEqual(32, out[0].sums[1]);
-    try expectEqual(Q8K{ .d = 0, .q = @splat(0), .sums = @splat(0) }, out[1]);
+    try expectEqual([3]i16{ -32 * (-127 + 64), 0, -32 * 32 }, out[0].centres[0..3].*);
+    try expectEqual(Q8K.zero, out[1]);
 }
 
 test "rounding" {
@@ -415,10 +445,15 @@ test "Q8_0 activations and products" {
 test "small products" {
     try expectEqual(1 * 4 + 2 * 5 - 3 * 6, dotF32(&.{ 1, 2, 3 }, &.{ 4, 5, -6 }));
     var out: [2]f32 = undefined;
-    dotKeys(&.{ 0.5, 2, 1, -1 }, &.{ 4, 0.25 }, 2, &out);
+    var in = [_]f32{ 4, 0.25, 0.5, 3 };
+    const queries: Rows = .{ .data = &in, .stride = 0, .count = 1 };
+    const weights: Rows = .{ .data = in[2..], .stride = 0, .count = 1 };
+    const results: Rows = .{ .data = &out, .stride = 0, .count = 1 };
+    dotKeys(&.{ 0.5, 2, 1, -1 }, 2, queries, 2, results);
     try expectEqual([_]f32{ 5, 7.5 }, out);
-    mixValues(&.{ 2, -4, 1, 1 }, &.{ 0.5, 3 }, &out);
-    try expectEqual([_]f32{ 4, 1 }, out);
+    out = .{ 0, 10 };
+    mixValues(&.{ 2, -4, 1, 1 }, 2, weights, results);
+    try expectEqual([_]f32{ 4, 11 }, out);
 }
 
 test "norm" {

@@ -10,6 +10,7 @@ const pack = @import("../pack.zig");
 const scalar = @import("scalar.zig");
 const Q8K = scalar.Q8K;
 const Q80 = scalar.Q80;
+const Rows = scalar.Rows;
 
 const features = builtin.cpu.features;
 const has_vnni = std.Target.x86.featureSetHas(features, .avxvnni);
@@ -56,6 +57,22 @@ inline fn madd(a: @Vector(16, i16), b: @Vector(16, i16)) I {
     );
 }
 
+/// Adds the products of 2 pairs of 16-bit numbers to each lane.
+inline fn dot2(sum: I, a: I, b: I) I {
+    if (has_vnni) return asm ("{vex} vpdpwssd %[b], %[a], %[sum]"
+        : [sum] "=x" (-> I),
+        : [_] "0" (sum),
+          [a] "x" (a),
+          [b] "x" (b),
+    );
+    return sum +% madd(@bitCast(a), @bitCast(b));
+}
+
+/// Repeats two 16-bit numbers in every lane.
+inline fn repeat2(values: *const [2]i16) I {
+    return @splat(@as(i32, @bitCast(values.*)));
+}
+
 /// Repeats 4 activation values in every lane.
 inline fn repeat4(values: *const [4]i8) B {
     return @bitCast(@as(@Vector(8, u32), @splat(@as(u32, @bitCast(values.*)))));
@@ -65,9 +82,9 @@ inline fn toFloats(v: *const [8]f16) F {
     return @floatCast(@as(@Vector(8, f16), v.*));
 }
 
-/// Number of activation rows that are multiplied at once. The sums of all rows, the weights and a
-/// temporary must fit in 16 registers.
-const tile = 4;
+/// Number of activation rows that are multiplied at once. More rows share the work of unpacking the
+/// weights, but the sums of all rows, the weights and a temporary must fit in 16 registers.
+const tile = 6;
 
 /// Splits the rows of `x` into tiles and calls `kernel` on each.
 inline fn tiled(
@@ -80,7 +97,11 @@ inline fn tiled(
 ) void {
     var row: usize = 0;
     while (row + tile <= rows) : (row += tile) kernel(tile, blocks, x + row * blocks.len, out + row * stride, stride);
-    while (row < rows) : (row += 1) kernel(1, blocks, x + row * blocks.len, out + row * stride, stride);
+    switch (rows - row) {
+        0 => {},
+        inline 1...tile - 1 => |n| kernel(n, blocks, x + row * blocks.len, out + row * stride, stride),
+        else => unreachable,
+    }
 }
 
 pub fn packedQ4K(blocks: []const pack.Q4Kx8, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void {
@@ -106,7 +127,7 @@ inline fn topBits(high: B, comptime step: usize) B {
 }
 
 inline fn kernelWithMinimums(comptime n: usize, comptime P: type, blocks: []const P, x: [*]const Q8K, out: [*]f32, stride: usize) void {
-    @setEvalBranchQuota(10_000);
+    @setEvalBranchQuota(20_000);
     const low: B = @splat(15);
     var totals: [n]F = @splat(@splat(0));
     for (blocks, 0..) |*w, b| {
@@ -142,14 +163,18 @@ inline fn kernelWithMinimums(comptime n: usize, comptime P: type, blocks: []cons
 
 /// totals += d * sums - dmin * minimums, for formats with minimums.
 inline fn addBlock(comptime n: usize, w: anytype, a: [n]*const Q8K, sums: *const [n]I, totals: *[n]F) void {
+    // The sums of 32 columns, as 16 bits. Pairs of them are at 0, 1, 4 and 5, counting in 32 bits.
+    var pairs: [n][8]i32 align(32) = undefined;
+    inline for (0..n) |i| {
+        pairs[i] = asm ("vpackssdw %[s], %[s], %[out]"
+            : [out] "=x" (-> I),
+            : [s] "x" (madd(a[i].sums, @splat(1))),
+        );
+    }
     var min_sums: [n]I = @splat(@splat(0));
-    inline for (0..4) |pair| {
-        const mins: @Vector(16, i16) = @as(@Vector(16, u8), @bitCast(w.mins[pair]));
-        inline for (0..n) |i| {
-            const s = a[i].sums[pair * 4 ..][0..4];
-            const both: [2]i16 = .{ s[0] + s[1], s[2] + s[3] };
-            min_sums[i] +%= madd(mins, @bitCast(@as(@Vector(8, u32), @splat(@as(u32, @bitCast(both))))));
-        }
+    inline for (0..4, .{ 0, 1, 4, 5 }) |pair, at| {
+        const mins: I = @bitCast(@as(@Vector(16, i16), @as(@Vector(16, u8), @bitCast(w.mins[pair]))));
+        inline for (0..n) |i| min_sums[i] = dot2(min_sums[i], mins, @splat(pairs[i][at]));
     }
     const d = toFloats(&w.d);
     const dmin = toFloats(&w.dmin);
@@ -164,8 +189,10 @@ pub fn packedQ6K(blocks: []const pack.Q6Kx8, x: [*]const Q8K, rows: usize, out: 
     tiled(kernelQ6K, blocks, x, rows, out, stride);
 }
 
+/// The stored values are 32 too high, which `centres` corrects. The sum of 8 columns then fits in 16
+/// bits, and one instruction can multiply it by the scale and add it.
 fn kernelQ6K(comptime n: usize, blocks: []const pack.Q6Kx8, x: [*]const Q8K, out: [*]f32, stride: usize) void {
-    @setEvalBranchQuota(10_000);
+    @setEvalBranchQuota(20_000);
     const low: B = @splat(15);
     const upper: B = @splat(0x30);
     var totals: [n]F = @splat(@splat(0));
@@ -177,20 +204,20 @@ fn kernelQ6K(comptime n: usize, blocks: []const pack.Q6Kx8, x: [*]const Q8K, out
         var sums: [n]I = @splat(@splat(0));
         inline for (0..16) |g| {
             const high: B = w.high[g];
-            const steps = [4]B{
-                (@as(B, w.low[g][0]) & low) | ((high << @splat(4)) & upper),
-                (@as(B, w.low[g][0]) >> @splat(4)) | ((high << @splat(2)) & upper),
-                (@as(B, w.low[g][1]) & low) | (high & upper),
-                (@as(B, w.low[g][1]) >> @splat(4)) | ((high >> @splat(2)) & upper),
-            };
             const scales: I = @as(@Vector(8, i8), w.scales[g]);
-            inline for (0..n) |i| {
-                // The stored values are 32 too high.
-                var group: I = @splat(-32 * @as(i32, a[i].sums[g]));
-                inline for (steps, 0..) |step, s| {
-                    group = dot4(group, step, repeat4(a[i].q[g * 16 + s * 4 ..][0..4]));
+            // The upper half of each sum is not used, so it is multiplied by 0.
+            const factors = scales & @as(I, @splat(0xffff));
+            inline for (0..2) |half| {
+                const bytes: B = w.low[g][half];
+                const first = (bytes & low) | ((if (half == 0) high << @splat(4) else high) & upper);
+                const second = ((bytes >> @splat(4)) & low) | ((if (half == 0) high << @splat(2) else high >> @splat(2)) & upper);
+                const at = g * 16 + half * 8;
+                inline for (0..n) |i| {
+                    var sum = repeat2(a[i].centres[g * 2 + half ..][0..2]);
+                    sum = dot4(sum, first, repeat4(a[i].q[at..][0..4]));
+                    sum = dot4(sum, second, repeat4(a[i].q[at + 4 ..][0..4]));
+                    sums[i] = dot2(sums[i], sum, factors);
                 }
-                sums[i] +%= group *% scales;
             }
         }
         const d = toFloats(&w.d);
@@ -206,7 +233,7 @@ pub fn packedQ80(blocks: []const pack.Q8_0x8, x: [*]const Q80, rows: usize, out:
 }
 
 fn kernelQ80(comptime n: usize, blocks: []const pack.Q8_0x8, x: [*]const Q80, out: [*]f32, stride: usize) void {
-    @setEvalBranchQuota(10_000);
+    @setEvalBranchQuota(20_000);
     var totals: [n]F = @splat(@splat(0));
     for (blocks, 0..) |*w, b| {
         var a: [n]*const Q80 = undefined;
@@ -260,7 +287,7 @@ pub fn quantizeQ8K(x: []const f32, out: []Q8K) void {
         for (0..32) |i| high = @max(high, @abs(@as(F, values[i * 8 ..][0..8].*)));
         const magnitude = @reduce(.Max, high);
         if (magnitude == 0) {
-            block.* = .{ .d = 0, .q = @splat(0), .sums = @splat(0) };
+            block.* = .zero;
             continue;
         }
         // The sign of the first of the largest values decides.
@@ -279,8 +306,14 @@ pub fn quantizeQ8K(x: []const f32, out: []Q8K) void {
                 q = if (half == 0) std.simd.join(part, @as(I, @splat(0))) else std.simd.join(std.simd.extract(q, 0, 8), part);
             }
             block.q[g * 16 ..][0..16].* = @as(@Vector(16, i8), @truncate(q));
-            block.sums[g] = @truncate(@reduce(.Add, q));
+            const halves: [2]@Vector(8, i16) = @bitCast(@as(@Vector(16, i16), @as(@Vector(16, i8), block.q[g * 16 ..][0..16].*)));
+            const first = @reduce(.Add, halves[0]);
+            const second = @reduce(.Add, halves[1]);
+            block.sums[g] = first + second;
+            block.centres[g * 2] = first *% -32;
+            block.centres[g * 2 + 1] = second *% -32;
         }
+        block.centres[32] = 0;
         block.d = 1 / inverse;
     }
 }
@@ -291,14 +324,47 @@ pub fn dotF32(a: []const f32, b: []const f32) f32 {
 
 /// Four sums at once hide the delay of each addition.
 inline fn dot(comptime T: type, a: []const T, b: []const f32) f32 {
+    var total = @reduce(.Add, partialSums(T, a.ptr, b));
+    for (b.len / 8 * 8..b.len) |i| total += @as(f32, a[i]) * b[i];
+    return total;
+}
+
+/// The products of all whole vectors, added up in 8 parts.
+inline fn partialSums(comptime T: type, a: [*]const T, b: []const f32) F {
     var sums: [4]F = @splat(@splat(0));
     var i: usize = 0;
     while (i + 32 <= b.len) : (i += 32) inline for (0..4) |k| {
         sums[k] = @mulAdd(F, wide(T, a[i + k * 8 ..][0..8]), b[i + k * 8 ..][0..8].*, sums[k]);
     };
     while (i + 8 <= b.len) : (i += 8) sums[0] = @mulAdd(F, wide(T, a[i..][0..8]), b[i..][0..8].*, sums[0]);
-    var total = @reduce(.Add, (sums[0] + sums[1]) + (sums[2] + sums[3]));
-    while (i < b.len) : (i += 1) total += @as(f32, a[i]) * b[i];
+    return (sums[0] + sums[1]) + (sums[2] + sums[3]);
+}
+
+/// The sums of the 8 numbers in each vector, in exactly the order of `@reduce`. So a result does not
+/// depend on whether it is calculated alone.
+inline fn addUp8(v: [8]F) F {
+    // Swaps rows and columns, so that each vector holds one number of every sum.
+    var x = v;
+    inline for (.{ 4, 2, 1 }) |distance| {
+        const from = x;
+        inline for (0..8) |i| {
+            if (i & distance != 0) continue;
+            // Negative places are in the second vector.
+            const masks = comptime blk: {
+                var m: [2][8]i32 = undefined;
+                for (0..8) |k| {
+                    const own = k & distance == 0;
+                    m[0][k] = if (own) k else ~@as(i32, k - distance);
+                    m[1][k] = if (own) k + distance else ~@as(i32, k);
+                }
+                break :blk m;
+            };
+            x[i] = @shuffle(f32, from[i], from[i + distance], masks[0]);
+            x[i + distance] = @shuffle(f32, from[i], from[i + distance], masks[1]);
+        }
+    }
+    var total = x[0];
+    inline for (1..8) |i| total += x[i];
     return total;
 }
 
@@ -306,33 +372,103 @@ inline fn wide(comptime T: type, v: *const [8]T) F {
     return @floatCast(@as(@Vector(8, T), v.*));
 }
 
-pub fn dotKeys(keys: []const f16, query: []const f32, scale: f32, out: []f32) void {
-    for (out, 0..) |*o, i| o.* = scale * dot(f16, keys[i * query.len ..][0..query.len], query);
+/// Several rows can share cached keys or values that were converted from F16 once. This is the
+/// number of cached rows converted at a time, and the largest size of one.
+const shared_rows = 16;
+const shared_size = 256;
+
+/// Calls `function` for parts of the cached rows and each of `count` rows that need them.
+inline fn shareCached(cached: []const f16, size: usize, count: usize, context: anytype, comptime function: anytype) void {
+    const positions = cached.len / size;
+    if (count == 1 or size > shared_size) {
+        for (0..count) |r| function(context, f16, cached.ptr, 0, positions, r);
+        return;
+    }
+    var floats: [shared_rows * shared_size]f32 align(32) = undefined;
+    var first: usize = 0;
+    while (first < positions) : (first += shared_rows) {
+        const rows = @min(shared_rows, positions - first);
+        const part = cached[first * size ..][0 .. rows * size];
+        var i: usize = 0;
+        while (i + 8 <= part.len) : (i += 8) floats[i..][0..8].* = wide(f16, part[i..][0..8]);
+        while (i < part.len) : (i += 1) floats[i] = part[i];
+        for (0..count) |r| function(context, f32, &floats, first, rows, r);
+    }
 }
 
-pub fn mixValues(values: []const f16, weights: []const f32, out: []f32) void {
-    @memset(out, 0);
-    const size = out.len;
+pub fn dotKeys(keys: []const f16, size: usize, queries: Rows, scale: f32, out: Rows) void {
+    const Work = struct {
+        size: usize,
+        queries: Rows,
+        scale: f32,
+        out: Rows,
+
+        inline fn part(c: @This(), comptime T: type, rows: [*]const T, first: usize, count: usize, r: usize) void {
+            const query = c.queries.row(r, c.size);
+            const results = c.out.row(r, first + count)[first..];
+            const done = switch (c.size) {
+                // The usual sizes, for which the compiler can unroll everything.
+                inline 64, 128 => |fixed| dotEights(T, fixed, rows, query[0..fixed], c.scale, results),
+                else => 0,
+            };
+            for (results[done..], done..) |*o, i| o.* = c.scale * dot(T, rows[i * c.size ..][0..c.size], query);
+        }
+    };
+    shareCached(keys, size, queries.count, Work{ .size = size, .queries = queries, .scale = scale, .out = out }, Work.part);
+}
+
+/// Calculates 8 results at a time, and returns how many it did.
+fn dotEights(comptime T: type, comptime size: usize, rows: [*]const T, query: *const [size]f32, scale: f32, results: []f32) usize {
+    @setEvalBranchQuota(20_000);
+    const q: [size / 8]F = @bitCast(query.*);
+    var done: usize = 0;
+    while (done + 8 <= results.len) : (done += 8) {
+        var totals: [8]F = undefined;
+        inline for (0..8) |k| {
+            const key = rows + (done + k) * size;
+            var sums: [4]F = @splat(@splat(0));
+            inline for (0..size / 8) |i| sums[i % 4] = @mulAdd(F, wide(T, key[i * 8 ..][0..8]), q[i], sums[i % 4]);
+            totals[k] = (sums[0] + sums[1]) + (sums[2] + sums[3]);
+        }
+        results[done..][0..8].* = @as(F, @splat(scale)) * addUp8(totals);
+    }
+    return done;
+}
+
+pub fn mixValues(values: []const f16, size: usize, weights: Rows, out: Rows) void {
+    const Work = struct {
+        size: usize,
+        weights: Rows,
+        out: Rows,
+
+        inline fn part(c: @This(), comptime T: type, rows: [*]const T, first: usize, count: usize, r: usize) void {
+            mixRows(T, rows, c.size, c.weights.row(r, first + count)[first..], c.out.row(r, c.size));
+        }
+    };
+    shareCached(values, size, weights.count, Work{ .size = size, .weights = weights, .out = out }, Work.part);
+}
+
+fn mixRows(comptime T: type, values: [*]const T, size: usize, weights: []const f32, out: []f32) void {
     // Few enough positions at a time that they stay in the nearest cache for all columns.
     const span = 64;
     var first: usize = 0;
     while (first < weights.len) : (first += span) {
         const part = weights[first..@min(weights.len, first + span)];
         var column: usize = 0;
-        while (column + 64 <= size) : (column += 64) mixColumns(8, values, size, first, column, part, out);
-        while (column + 8 <= size) : (column += 8) mixColumns(1, values, size, first, column, part, out);
+        while (column + 64 <= size) : (column += 64) mixColumns(T, 8, values, size, first, column, part, out);
+        while (column + 8 <= size) : (column += 8) mixColumns(T, 1, values, size, first, column, part, out);
         while (column < size) : (column += 1) {
             for (part, first..) |w, p| out[column] += w * @as(f32, values[p * size + column]);
         }
     }
 }
 
-inline fn mixColumns(comptime n: usize, values: []const f16, size: usize, first: usize, column: usize, weights: []const f32, out: []f32) void {
+inline fn mixColumns(comptime T: type, comptime n: usize, values: [*]const T, size: usize, first: usize, column: usize, weights: []const f32, out: []f32) void {
     var sums: [n]F = undefined;
     inline for (0..n) |k| sums[k] = out[column + k * 8 ..][0..8].*;
     for (weights, first..) |w, p| {
         const row = values[p * size + column ..][0 .. n * 8];
-        inline for (0..n) |k| sums[k] = @mulAdd(F, wide(f16, row[k * 8 ..][0..8]), @splat(w), sums[k]);
+        inline for (0..n) |k| sums[k] = @mulAdd(F, wide(T, row[k * 8 ..][0..8]), @splat(w), sums[k]);
     }
     inline for (0..n) |k| out[column + k * 8 ..][0..8].* = sums[k];
 }

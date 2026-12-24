@@ -39,7 +39,7 @@ fn randomActivations(comptime X: type, rows: []X, extreme: bool) !void {
 test "quantised products are exactly equal" {
     inline for (.{ pack.Q8_0x8, pack.Q4Kx8, pack.Q5Kx8, pack.Q6Kx8 }, .{ "packedQ80", "packedQ4K", "packedQ5K", "packedQ6K" }) |P, name| {
         const X = if (P == pack.Q8_0x8) Q80 else Q8K;
-        for ([_]usize{ 1, 3 }) |blocks| for ([_]usize{ 1, 2, 4, 5, 11 }) |rows| for (0..9) |round| {
+        for ([_]usize{ 1, 3 }) |blocks| for ([_]usize{ 1, 2, 3, 4, 5, 6, 11 }) |rows| for (0..9) |round| {
             const extreme = round < 3;
             const w = try gpa.alloc(P, blocks);
             defer gpa.free(w);
@@ -146,7 +146,10 @@ test "activation quantisation survives damaged values" {
             // The scales can be NaN, which is not equal to itself.
             for (expected, actual) |e, a| {
                 try std.testing.expectEqualSlices(i8, &e.q, &a.q);
-                if (X == Q80) try std.testing.expectEqual(e.sum, a.sum) else try std.testing.expectEqualSlices(i16, &e.sums, &a.sums);
+                if (X == Q80) try std.testing.expectEqual(e.sum, a.sum) else {
+                    try std.testing.expectEqualSlices(i16, &e.sums, &a.sums);
+                    try std.testing.expectEqualSlices(i16, &e.centres, &a.centres);
+                }
             }
         }
     };
@@ -195,17 +198,34 @@ test "attention over the cache" {
         const cache = try gpa.alloc(f16, size * positions);
         defer gpa.free(cache);
         for (cache) |*v| v.* = @floatCast(random.floatNorm(f32));
-        const x = try gpa.alloc(f32, 3 * @max(size, positions));
+        const count = 5;
+        // Space between the rows shows whether a kernel writes outside its own.
+        const n = @max(size, positions) + 3;
+        const x = try gpa.alloc(f32, 4 * count * n);
         defer gpa.free(x);
-        const n = x.len / 3;
-        fill(x[0..n], 1);
-        scalar.dotKeys(cache, x[0..size], 0.5, x[n..][0..positions]);
-        best.dotKeys(cache, x[0..size], 0.5, x[2 * n ..][0..positions]);
-        try expectClose(x[n..][0..positions], x[2 * n ..][0..positions], @floatFromInt(size), 1e-6);
+        fill(x[0 .. count * n], 1);
+        const Rows = zlama.kernels.Rows;
+        const in: Rows = .{ .data = x.ptr, .stride = n, .count = count };
+        const expected: Rows = .{ .data = x[count * n ..].ptr, .stride = n, .count = count };
+        const actual: Rows = .{ .data = x[2 * count * n ..].ptr, .stride = n, .count = count };
+        const alone: Rows = .{ .data = x[3 * count * n ..].ptr, .stride = n, .count = count };
 
-        scalar.mixValues(cache, x[0..positions], x[n..][0..size]);
-        best.mixValues(cache, x[0..positions], x[2 * n ..][0..size]);
-        try expectClose(x[n..][0..size], x[2 * n ..][0..size], @floatFromInt(positions), 1e-6);
+        for ([_]bool{ true, false }) |dot| {
+            @memset(x[count * n ..], 7);
+            const used = if (dot) positions else size;
+            const terms: f32 = @floatFromInt(if (dot) size else positions);
+            if (dot) scalar.dotKeys(cache, size, in, 0.5, expected) else scalar.mixValues(cache, size, in, expected);
+            if (dot) best.dotKeys(cache, size, in, 0.5, actual) else best.mixValues(cache, size, in, actual);
+            for (0..count) |r| {
+                const one: Rows = .{ .data = in.row(r, n).ptr, .stride = 0, .count = 1 };
+                const to: Rows = .{ .data = alone.row(r, n).ptr, .stride = 0, .count = 1 };
+                if (dot) best.dotKeys(cache, size, one, 0.5, to) else best.mixValues(cache, size, one, to);
+                try expectClose(expected.row(r, used), actual.row(r, used), terms + 7, 1e-6);
+                // Tokens must get the same results alone as in a batch.
+                try std.testing.expectEqualSlices(f32, alone.row(r, n), actual.row(r, n));
+                for (actual.row(r, n)[used..]) |v| try std.testing.expectEqual(7, v);
+            }
+        }
     };
 }
 

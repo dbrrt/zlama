@@ -12,6 +12,7 @@ const scalar_versions = @import("scalar.zig");
 const x86 = @import("x86.zig");
 pub const Q8K = scalar_versions.Q8K;
 pub const Q80 = scalar_versions.Q80;
+pub const Rows = scalar_versions.Rows;
 
 /// Rows of input for products. The quantised forms hold the same rows, for matrices that need them.
 pub const Input = struct {
@@ -37,8 +38,8 @@ pub const Kernels = struct {
     packedQ80: *const fn (blocks: []const pack.Q8_0x8, x: [*]const Q80, rows: usize, out: [*]f32, stride: usize) void,
     packedQ6K: *const fn (blocks: []const pack.Q6Kx8, x: [*]const Q8K, rows: usize, out: [*]f32, stride: usize) void,
     dotF32: *const fn (a: []const f32, b: []const f32) f32,
-    dotKeys: *const fn (keys: []const f16, query: []const f32, scale: f32, out: []f32) void,
-    mixValues: *const fn (values: []const f16, weights: []const f32, out: []f32) void,
+    dotKeys: *const fn (keys: []const f16, size: usize, queries: Rows, scale: f32, out: Rows) void,
+    mixValues: *const fn (values: []const f16, size: usize, weights: Rows, out: Rows) void,
     toF16: *const fn (x: []const f32, out: []f16) void,
     rmsNorm: *const fn (x: []const f32, weights: []const f32, epsilon: f32, out: []f32) void,
     rotaryAngles: *const fn (position: u32, base: f32, scaling: ?PositionScaling, cos: []f32, sin: []f32) void,

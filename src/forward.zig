@@ -18,8 +18,10 @@ pub fn run(s: *Session, tokens: []const Token, score_rows: usize) error{Interrup
     s.forRanges(n, n, 8, Start{ .s = s, .tokens = tokens }, Start.range);
     for (s.model.layers, 0..) |*layer, index| {
         try s.checkCancelled();
-        attention(s, layer, index, n);
-        feedForward(s, layer, n);
+        // After the last layer, only the tokens with scores matter. The others still fill the cache.
+        const needed = if (index + 1 == s.model.layers.len) score_rows else n;
+        attention(s, layer, index, n, needed);
+        feedForward(s, layer, n, needed);
     }
     // An interrupt leaves parts of the last layer undone.
     try s.checkCancelled();
@@ -67,15 +69,17 @@ fn normalise(s: *Session, weights: []const f32, x: []f32, n: usize) void {
     s.forRanges(n, n, 16, Work{ .s = s, .weights = weights, .x = x }, Work.range);
 }
 
-/// hidden += result, for each of `n` tokens.
-fn addResult(s: *Session, n: usize) void {
+/// hidden += result, for each of the last `needed` of `n` tokens. The results begin with theirs.
+fn addResult(s: *Session, n: usize, needed: usize) void {
     const Work = struct {
-        fn range(c: *Session, begin: usize, end: usize, _: usize) void {
-            const width = c.model.settings.width;
-            for (begin..end) |i| c.kernels.add(row(c.hidden, i, width), row(c.result, i, width));
+        s: *Session,
+        first: usize,
+        fn range(c: @This(), begin: usize, end: usize, _: usize) void {
+            const width = c.s.model.settings.width;
+            for (begin..end) |i| c.s.kernels.add(row(c.s.hidden, c.first + i, width), row(c.s.result, i, width));
         }
     };
-    s.forRanges(n, n, 16, s, Work.range);
+    s.forRanges(needed, needed, 16, Work{ .s = s, .first = n - needed }, Work.range);
 }
 
 const Product = struct { matrix: Matrix, out: []f32 };
@@ -90,8 +94,9 @@ fn multiply(s: *Session, n: usize, x: []const f32, products: []const Product) vo
         /// Pieces of all products together.
         pieces: usize,
 
-        /// Few enough tokens that their quantised values stay in the second-level cache.
-        const block = 128;
+        /// Few enough tokens that their quantised values stay in the second-level cache, and a multiple of
+        /// the number of rows that the kernels multiply at once.
+        const block = 126;
 
         fn quantize(c: @This(), begin: usize, end: usize, _: usize) void {
             const cols = c.products[0].matrix.cols;
@@ -144,26 +149,36 @@ fn multiply(s: *Session, n: usize, x: []const f32, products: []const Product) vo
     s.forRanges(n, items, size, work, Work.range);
 }
 
-/// hidden += attention(norm(hidden)), for each of `n` tokens.
-fn attention(s: *Session, layer: *const Layer, index: usize, n: usize) void {
+/// hidden += attention(norm(hidden)), for each of the last `needed` of `n` tokens. Fills the cache for
+/// all of them.
+fn attention(s: *Session, layer: *const Layer, index: usize, n: usize, needed: usize) void {
+    const first = n - needed;
+    const width = s.model.settings.width;
     normalise(s, layer.attn_norm, s.hidden, n);
-    multiply(s, n, s.normed, &.{
-        .{ .matrix = layer.attn_q, .out = s.query },
-        .{ .matrix = layer.attn_k, .out = s.key },
-        .{ .matrix = layer.attn_v, .out = s.value },
-    });
-    const work: Heads = .{ .s = s, .layer = layer, .index = index, .n = n };
+    const keys: Product = .{ .matrix = layer.attn_k, .out = s.key };
+    const values: Product = .{ .matrix = layer.attn_v, .out = s.value };
+    const queries: Product = .{ .matrix = layer.attn_q, .out = s.query };
+    if (first == 0) {
+        multiply(s, n, s.normed, &.{ queries, keys, values });
+    } else {
+        multiply(s, n, s.normed, &.{ keys, values });
+        if (needed > 0) multiply(s, needed, s.normed[first * width ..], &.{queries});
+    }
+    const work: Heads = .{ .s = s, .layer = layer, .index = index, .first = first, .needed = needed };
     s.forRanges(n, n, 8, work, Heads.prepare);
-    s.forRanges(n, s.model.settings.heads * n, 16, work, Heads.attend);
-    multiply(s, n, s.attended, &.{.{ .matrix = layer.attn_output, .out = s.result }});
-    addResult(s, n);
+    if (needed == 0) return;
+    s.forRanges(needed, s.model.settings.heads * needed, 16, work, Heads.attend);
+    multiply(s, needed, s.attended, &.{.{ .matrix = layer.attn_output, .out = s.result }});
+    addResult(s, n, needed);
 }
 
-const Heads = struct {
+pub const Heads = struct {
     s: *Session,
     layer: *const Layer,
     index: usize,
-    n: usize,
+    /// The first token whose result is needed. The rows of queries and results begin with it.
+    first: usize,
+    needed: usize,
 
     /// Rotates queries and keys, and stores keys and values in the cache.
     fn prepare(c: Heads, begin: usize, end: usize, _: usize) void {
@@ -186,9 +201,10 @@ const Heads = struct {
                 k.toF16(key, s.cacheRows(s.cached_keys, c.index, h, position, 1));
                 k.toF16(row(s.value, i * settings.kv_heads + h, size), s.cacheRows(s.cached_values, c.index, h, position, 1));
             }
+            if (i < c.first) continue;
             const temperature = attentionTemperature(settings, position);
             for (0..settings.heads) |h| {
-                const query = row(s.query, i * settings.heads + h, size);
+                const query = row(s.query, (i - c.first) * settings.heads + h, size);
                 if (c.layer.attn_q_norm) |norm| k.rmsNorm(query, norm, settings.norm_epsilon, query);
                 rotate(query, cos, sin);
                 if (temperature != 1) for (query) |*q| {
@@ -201,7 +217,10 @@ const Heads = struct {
         }
     }
 
-    /// Item i is one head of one token.
+    /// The number of tokens whose heads are calculated together.
+    pub const group = 8;
+
+    /// Item i is one head of one token whose result is needed.
     fn attend(c: Heads, begin: usize, end: usize, thread: usize) void {
         const s = c.s;
         if (s.isCancelled()) return;
@@ -209,16 +228,41 @@ const Heads = struct {
         const settings = &s.model.settings;
         const size: usize = settings.head_size;
         const scale = 1 / @sqrt(@as(f32, @floatFromInt(size)));
-        for (begin..end) |item| {
-            const h = item / c.n;
-            const i = item % c.n;
-            const positions = s.position + i + 1;
+        const all_weights = s.attention_weights[thread * @min(s.batch, group) * s.context ..].ptr;
+        var item = begin;
+        while (item < end) {
+            const h = item / c.needed;
+            const i = item % c.needed;
+            const count = @min(group, end - item, c.needed - i);
+            item += count;
             const kv_head = h / (settings.heads / settings.kv_heads);
-            const weights = s.attention_weights[thread * s.context ..][0..positions];
-            k.dotKeys(s.cacheRows(s.cached_keys, c.index, kv_head, 0, positions), row(s.query, i * settings.heads + h, size), scale, weights);
-            k.softmax(weights);
-            k.mixValues(s.cacheRows(s.cached_values, c.index, kv_head, 0, positions), weights, row(s.attended, i * settings.heads + h, size));
+            const stride = settings.heads * size;
+            const queries: kernels.Rows = .{ .data = s.query[i * stride + h * size ..].ptr, .stride = stride, .count = count };
+            const weights: kernels.Rows = .{ .data = all_weights, .stride = s.context, .count = count };
+            const out: kernels.Rows = .{ .data = s.attended[i * stride + h * size ..].ptr, .stride = stride, .count = count };
+
+            // All of these tokens see the positions up to the first of them. The later ones also see
+            // those in between.
+            const shared = s.position + c.first + i + 1;
+            k.dotKeys(s.cacheRows(s.cached_keys, c.index, kv_head, 0, shared), size, queries, scale, weights);
+            for (1..count) |r| {
+                const rest: kernels.Rows = .{ .data = weights.row(r, s.context)[shared..].ptr, .stride = 0, .count = 1 };
+                k.dotKeys(s.cacheRows(s.cached_keys, c.index, kv_head, shared, r), size, single(queries, r), scale, rest);
+            }
+            for (0..count) |r| {
+                k.softmax(weights.row(r, shared + r));
+                @memset(out.row(r, size), 0);
+            }
+            k.mixValues(s.cacheRows(s.cached_values, c.index, kv_head, 0, shared), size, weights, out);
+            for (1..count) |r| {
+                const rest: kernels.Rows = .{ .data = weights.row(r, s.context)[shared..].ptr, .stride = 0, .count = 1 };
+                k.mixValues(s.cacheRows(s.cached_values, c.index, kv_head, shared, r), size, rest, single(out, r));
+            }
         }
+    }
+
+    fn single(rows: kernels.Rows, r: usize) kernels.Rows {
+        return .{ .data = rows.data + r * rows.stride, .stride = 0, .count = 1 };
     }
 };
 
@@ -229,10 +273,12 @@ pub fn attentionTemperature(c: *const Settings, position: usize) f32 {
     return @floatCast(@log(contexts + 1) * c.temperature_scale + 1);
 }
 
-/// hidden += down(silu(gate(x)) * up(x)) with x = norm(hidden), for each of `n` tokens.
-fn feedForward(s: *Session, layer: *const Layer, n: usize) void {
-    normalise(s, layer.ffn_norm, s.hidden, n);
-    multiply(s, n, s.normed, &.{
+/// hidden += down(silu(gate(x)) * up(x)) with x = norm(hidden), for each of the last `needed` of `n`
+/// tokens.
+fn feedForward(s: *Session, layer: *const Layer, n: usize, needed: usize) void {
+    if (needed == 0) return;
+    normalise(s, layer.ffn_norm, s.hidden[(n - needed) * s.model.settings.width ..], needed);
+    multiply(s, needed, s.normed, &.{
         .{ .matrix = layer.ffn_gate, .out = s.gate },
         .{ .matrix = layer.ffn_up, .out = s.up },
     });
@@ -242,7 +288,7 @@ fn feedForward(s: *Session, layer: *const Layer, n: usize) void {
             for (begin..end) |i| c.kernels.siluGate(row(c.gate, i, width), row(c.up, i, width), row(c.up, i, width));
         }
     };
-    s.forRanges(n, n, 4, s, Gate.range);
-    multiply(s, n, s.up, &.{.{ .matrix = layer.ffn_down, .out = s.result }});
-    addResult(s, n);
+    s.forRanges(needed, needed, 4, s, Gate.range);
+    multiply(s, needed, s.up, &.{.{ .matrix = layer.ffn_down, .out = s.result }});
+    addResult(s, n, needed);
 }
