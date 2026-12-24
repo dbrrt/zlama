@@ -1,0 +1,33 @@
+# Runs everything that needs no model file. `zlama verify` needs models, so it runs by hand.
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # The machines may lack AVX-VNNI. `x86_64_v3` makes sure that the kernels without it are tested, and
+        # `x86_64` that the scalar ones are enough.
+        cpu: [native, x86_64_v3, x86_64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Zig
+        run: |
+          curl -fsSLo zig.tar.xz https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz
+          echo "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00  zig.tar.xz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/zig"
+          tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1
+          rm zig.tar.xz
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      - run: zig fmt --check build.zig src tests
+      - run: zig build test --summary all -Dcpu=${{ matrix.cpu }}
+      - run: zig build -Doptimize=ReleaseFast -Dcpu=${{ matrix.cpu }}

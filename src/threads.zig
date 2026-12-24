@@ -30,6 +30,23 @@ const futex = struct {
     }
 };
 
+/// The CPUs that the calling thread may run on. A pool pins the thread that creates it, and threads that this
+/// one starts later would inherit that.
+pub const AllowedCpus = struct {
+    set: Affinity,
+
+    pub fn current() AllowedCpus {
+        var a: AllowedCpus = .{ .set = if (is_linux) @splat(0) else {} };
+        if (is_linux) _ = linux.sched_getaffinity(0, @sizeOf(linux.cpu_set_t), &a.set);
+        return a;
+    }
+
+    /// Lets the calling thread run on all of them.
+    pub fn apply(a: *const AllowedCpus) void {
+        if (is_linux) linux.sched_setaffinity(0, &a.set) catch {};
+    }
+};
+
 /// The CPUs of this machine in the order in which threads are placed on them.
 pub const Topology = struct {
     order: [max_threads]u16 = undefined,
@@ -69,9 +86,17 @@ pub const Topology = struct {
         return t;
     }
 
-    /// One thread per core, without the slow cores that lack L3.
+    /// For prompts, where the calculation is the limit: one thread per core, without the slow cores that
+    /// lack L3.
     pub fn defaultCount(t: *const Topology) usize {
         return @max(1, t.performance + t.efficient);
+    }
+
+    /// For generation, where memory is the limit. More efficient cores add no bandwidth, but every step
+    /// waits for the slowest of them. The measured sweeps are in
+    /// specs/001-qwen3-cpu-inference/benchmarks.md.
+    pub fn defaultGeneration(t: *const Topology) usize {
+        return if (t.performance == 0) t.defaultCount() else t.performance + t.efficient / 4;
     }
 
     const CpuSet = std.StaticBitSet(max_threads);
@@ -275,7 +300,7 @@ pub fn counts(t: *const Topology, generation: ?u32, batch: ?u32, diag: *Diagnost
             return diag.fail(error.TooManyThreads, "{d} threads were requested, but only {d} CPUs are available", .{ wanted.?, t.count });
     }
     return .{
-        generation orelse t.defaultCount(),
+        generation orelse t.defaultGeneration(),
         batch orelse generation orelse t.defaultCount(),
     };
 }
@@ -310,7 +335,7 @@ test "CPU lists, and thread counts" {
 
     var diag: Diagnostic = .{};
     const t: Topology = .{ .count = 22, .performance = 6, .efficient = 8 };
-    try std.testing.expectEqual([2]usize{ 14, 14 }, try counts(&t, null, null, &diag));
+    try std.testing.expectEqual([2]usize{ 8, 14 }, try counts(&t, null, null, &diag));
     try std.testing.expectEqual([2]usize{ 3, 3 }, try counts(&t, 3, null, &diag));
     try std.testing.expectEqual([2]usize{ 3, 22 }, try counts(&t, 3, 22, &diag));
     try std.testing.expectError(error.TooManyThreads, counts(&t, 23, null, &diag));

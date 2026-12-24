@@ -167,7 +167,7 @@ fn attention(s: *Session, layer: *const Layer, index: usize, n: usize, needed: u
     const work: Heads = .{ .s = s, .layer = layer, .index = index, .first = first, .needed = needed };
     s.forRanges(n, n, 8, work, Heads.prepare);
     if (needed == 0) return;
-    s.forRanges(needed, s.model.settings.heads * needed, 16, work, Heads.attend);
+    s.forRanges(needed, s.model.settings.kv_heads * work.blocks(), 1, work, Heads.attend);
     multiply(s, needed, s.attended, &.{.{ .matrix = layer.attn_output, .out = s.result }});
     addResult(s, n, needed);
 }
@@ -198,8 +198,20 @@ pub const Heads = struct {
                 const key = row(s.key, i * settings.kv_heads + h, size);
                 if (c.layer.attn_k_norm) |norm| k.rmsNorm(key, norm, settings.norm_epsilon, key);
                 rotate(key, cos, sin);
-                k.toF16(key, s.cacheRows(s.cached_keys, c.index, h, position, 1));
-                k.toF16(row(s.value, i * settings.kv_heads + h, size), s.cacheRows(s.cached_values, c.index, h, position, 1));
+                const value = row(s.value, i * settings.kv_heads + h, size);
+                switch (s.cache_format) {
+                    .f16 => {
+                        k.toF16(key, s.cacheRows(s.cached_keys, c.index, h, position, 1));
+                        k.toF16(value, s.cacheRows(s.cached_values, c.index, h, position, 1));
+                    },
+                    .q8_0 => {
+                        var quantized: [max_blocks]kernels.Q80 = undefined;
+                        k.quantizeQ80(key, quantized[0 .. size / 32]);
+                        for (s.keyGroups(c.index, h, position / 8, 1), quantized[0 .. size / 32]) |*to, *from| to.setRow(position % 8, &from.q, @floatCast(from.d));
+                        k.quantizeQ80(value, quantized[0 .. size / 32]);
+                        for (s.valueRows(c.index, h, position, 1), quantized[0 .. size / 32]) |*to, *from| to.* = .{ .d = @floatCast(from.d), .q = from.q };
+                    },
+                }
             }
             if (i < c.first) continue;
             const temperature = attentionTemperature(settings, position);
@@ -212,57 +224,103 @@ pub const Heads = struct {
                 };
                 // The reference also rounds the query to F16 when it processes a single token, but not for
                 // several at once. Here the result must not depend on that, so it is always rounded.
-                for (query) |*q| q.* = @as(f16, @floatCast(q.*));
+                if (s.cache_format == .f16) for (query) |*q| {
+                    q.* = @as(f16, @floatCast(q.*));
+                };
             }
         }
     }
 
-    /// The number of tokens whose heads are calculated together.
-    pub const group = 8;
+    /// The most 32-value blocks in a head, from the limit on its size.
+    const max_blocks = 4096 / 32;
 
-    /// Item i is one head of one token whose result is needed.
+    /// About how many queries are handled at once. All queries of an item read the same cached keys and
+    /// values, so these come from memory only once for them. A multiple of the rows that the kernels for
+    /// Q8_0 multiply at once.
+    const queries_at_once = 12;
+
+    /// The number of tokens in an item, for sessions with batches of up to `batch` tokens.
+    fn tokensAtOnce(settings: *const Settings, batch: usize) usize {
+        return @min(batch, @max(1, queries_at_once / sharing(settings)));
+    }
+
+    /// The number of heads that use the same keys and values.
+    fn sharing(settings: *const Settings) usize {
+        return settings.heads / settings.kv_heads;
+    }
+
+    /// The largest number of queries in an item.
+    pub fn rowsAtOnce(settings: *const Settings, batch: usize) usize {
+        return sharing(settings) * tokensAtOnce(settings, batch);
+    }
+
+    fn blocks(c: Heads) usize {
+        return std.math.divCeil(usize, c.needed, tokensAtOnce(&c.s.model.settings, c.s.batch)) catch unreachable;
+    }
+
+    /// Item i is one key/value head for one block of tokens, with all the heads that share it.
     fn attend(c: Heads, begin: usize, end: usize, thread: usize) void {
+        for (begin..end) |item| {
+            if (c.s.isCancelled()) return;
+            c.attendBlock(item / c.blocks(), item % c.blocks(), thread);
+        }
+    }
+
+    fn attendBlock(c: Heads, kv_head: usize, block: usize, thread: usize) void {
         const s = c.s;
-        if (s.isCancelled()) return;
         const k = s.kernels;
         const settings = &s.model.settings;
         const size: usize = settings.head_size;
         const scale = 1 / @sqrt(@as(f32, @floatFromInt(size)));
-        const all_weights = s.attention_weights[thread * @min(s.batch, group) * s.context ..].ptr;
-        var item = begin;
-        while (item < end) {
-            const h = item / c.needed;
-            const i = item % c.needed;
-            const count = @min(group, end - item, c.needed - i);
-            item += count;
-            const kv_head = h / (settings.heads / settings.kv_heads);
-            const stride = settings.heads * size;
-            const queries: kernels.Rows = .{ .data = s.query[i * stride + h * size ..].ptr, .stride = stride, .count = count };
-            const weights: kernels.Rows = .{ .data = all_weights, .stride = s.context, .count = count };
-            const out: kernels.Rows = .{ .data = s.attended[i * stride + h * size ..].ptr, .stride = stride, .count = count };
+        const share = sharing(settings);
+        const i = block * tokensAtOnce(settings, s.batch);
+        const tokens = @min(tokensAtOnce(settings, s.batch), c.needed - i);
+        const count = share * tokens;
 
-            // All of these tokens see the positions up to the first of them. The later ones also see
-            // those in between.
-            const shared = s.position + c.first + i + 1;
-            k.dotKeys(s.cacheRows(s.cached_keys, c.index, kv_head, 0, shared), size, queries, scale, weights);
-            for (1..count) |r| {
-                const rest: kernels.Rows = .{ .data = weights.row(r, s.context)[shared..].ptr, .stride = 0, .count = 1 };
-                k.dotKeys(s.cacheRows(s.cached_keys, c.index, kv_head, shared, r), size, single(queries, r), scale, rest);
-            }
-            for (0..count) |r| {
-                k.softmax(weights.row(r, shared + r));
-                @memset(out.row(r, size), 0);
-            }
-            k.mixValues(s.cacheRows(s.cached_values, c.index, kv_head, 0, shared), size, weights, out);
-            for (1..count) |r| {
-                const rest: kernels.Rows = .{ .data = weights.row(r, s.context)[shared..].ptr, .stride = 0, .count = 1 };
-                k.mixValues(s.cacheRows(s.cached_values, c.index, kv_head, shared, r), size, rest, single(out, r));
+        // Row t * share + h is for head h of the group and token t.
+        const most = rowsAtOnce(settings, s.batch);
+        const queries: kernels.Rows = .{ .data = s.attention_queries[thread * most * size ..].ptr, .stride = size, .count = count };
+        const out: kernels.Rows = .{ .data = s.attention_results[thread * most * size ..].ptr, .stride = size, .count = count };
+        const stride = s.weightStride();
+        const weights: kernels.Rows = .{ .data = s.attention_weights[thread * most * stride ..].ptr, .stride = stride, .count = count };
+        for (0..tokens) |t| {
+            const from = s.query[((i + t) * settings.heads + kv_head * share) * size ..][0 .. share * size];
+            @memcpy(queries.data[t * share * size ..][0 .. share * size], from);
+        }
+
+        // All of these tokens see the positions up to the first of them. The later ones also see
+        // those in between.
+        const shared = s.position + c.first + i + 1;
+        switch (s.cache_format) {
+            .f16 => {
+                k.dotKeys(s.cacheRows(s.cached_keys, c.index, kv_head, 0, shared), size, queries, scale, weights);
+                for (1..tokens) |t| {
+                    k.dotKeys(s.cacheRows(s.cached_keys, c.index, kv_head, shared, t), size, queries.part(t * share, share), scale, weights.part(t * share, share).from(shared));
+                }
+            },
+            .q8_0 => {
+                const quantized = s.attention_quantized[thread * most * (size / 32) ..][0 .. count * (size / 32)];
+                k.quantizeQ80(queries.data[0 .. count * size], quantized);
+                // Whole groups of positions. Weights of positions that a token does not see are not used.
+                const groups = std.math.divCeil(usize, shared + tokens - 1, 8) catch unreachable;
+                k.dotKeysQ80(s.keyGroups(c.index, kv_head, 0, groups), quantized, scale, weights);
+            },
+        }
+        for (0..count) |r| k.softmax(weights.row(r, shared + r / share));
+        @memset(out.data[0 .. count * size], 0);
+        for (0..tokens) |t| {
+            // First the positions that all tokens see, and then those that only later tokens do.
+            const rows, const first, const positions = if (t == 0) .{ count, 0, shared } else .{ share, shared, t };
+            const some = weights.part(t * share, rows).from(first);
+            switch (s.cache_format) {
+                .f16 => k.mixValues(s.cacheRows(s.cached_values, c.index, kv_head, first, positions), size, some, out.part(t * share, rows)),
+                .q8_0 => k.mixValuesQ80(s.valueRows(c.index, kv_head, first, positions), size, some, out.part(t * share, rows)),
             }
         }
-    }
-
-    fn single(rows: kernels.Rows, r: usize) kernels.Rows {
-        return .{ .data = rows.data + r * rows.stride, .stride = 0, .count = 1 };
+        for (0..tokens) |t| {
+            const to = s.attended[((i + t) * settings.heads + kv_head * share) * size ..][0 .. share * size];
+            @memcpy(to, out.data[t * share * size ..][0 .. share * size]);
+        }
     }
 };
 

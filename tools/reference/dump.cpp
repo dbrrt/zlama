@@ -8,6 +8,7 @@
 //   DUMP_PLAIN=1  does not repack the weights
 //   DUMP_FLASH=1  uses the combined attention operation
 //   DUMP_GPU=1    calculates on the GPU, if llama.cpp was built for one (Metal on a Mac)
+//   DUMP_CACHE=q8_0  keeps keys and values in Q8_0. llama.cpp needs DUMP_FLASH=1 for this
 //   DUMP_BATCH=n  processes batches of n tokens instead of 512
 // Tokens that are known in advance are processed in batches too, which saves most of the time.
 
@@ -89,6 +90,11 @@ int main(int argc, char ** argv) {
         params.n_threads_batch = threads;
         // By default, attention is calculated in the same steps as in zlama.
         params.flash_attn_type = flash ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        const char * cache = getenv("DUMP_CACHE");
+        if (cache) {
+            if (std::string(cache) != "q8_0") fail("DUMP_CACHE must be q8_0");
+            params.type_k = params.type_v = GGML_TYPE_Q8_0;
+        }
         llama_context * ctx = llama_init_from_model(model, params);
         if (!ctx) fail("cannot create a context");
         llama_batch_ext * batch = llama_batch_ext_init(ctx);

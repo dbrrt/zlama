@@ -10,7 +10,7 @@ const gpa = std.testing.allocator;
 
 const vocabulary = random_model.vocabulary;
 
-fn compare(comptime family: []const u8, format: formats.Format, format_id: u32) !void {
+fn compare(comptime family: []const u8, format: formats.Format, format_id: u32, cache: zlama.session.CacheFormat) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -24,7 +24,7 @@ fn compare(comptime family: []const u8, format: formats.Format, format_id: u32) 
 
     const expected = try a.alloc(f32, tokens.len * vocabulary);
     {
-        var s: Session = try .init(gpa, &model, &zlama.kernels.Kernels.scalar, .{}, &diag);
+        var s: Session = try .init(gpa, &model, &zlama.kernels.Kernels.scalar, .{ .cache_format = cache }, &diag);
         defer s.deinit(gpa);
         for (tokens, 0..) |token, i| @memcpy(expected[i * vocabulary ..][0..vocabulary], try s.process(&.{token}));
     }
@@ -35,6 +35,7 @@ fn compare(comptime family: []const u8, format: formats.Format, format_id: u32) 
         var options: zlama.session.Options = .on(&runtime);
         options.batch = batch;
         options.score_rows = batch;
+        options.cache_format = cache;
         var s: Session = try .init(gpa, &model, runtime.kernels, options, &diag);
         defer s.deinit(gpa);
         while (s.position < tokens.len) {
@@ -51,19 +52,21 @@ fn compare(comptime family: []const u8, format: formats.Format, format_id: u32) 
 }
 
 test "threads, batches and fast kernels do not change the scores" {
-    const Case = struct { family: enum { qwen3, mistral3 }, format: formats.Format, id: u32 };
+    const Case = struct { family: enum { qwen3, mistral3 }, format: formats.Format, id: u32, cache: zlama.session.CacheFormat = .f16 };
     const cases = [_]Case{
         .{ .family = .qwen3, .format = .q4_k, .id = 12 },
         .{ .family = .mistral3, .format = .q4_k, .id = 12 },
         .{ .family = .mistral3, .format = .q5_k, .id = 13 },
         .{ .family = .mistral3, .format = .q6_k, .id = 14 },
         .{ .family = .mistral3, .format = .q8_0, .id = 8 },
+        .{ .family = .qwen3, .format = .q4_k, .id = 12, .cache = .q8_0 },
+        .{ .family = .mistral3, .format = .q8_0, .id = 8, .cache = .q8_0 },
     };
     // The cases are independent, so they run at the same time.
     const Run = struct {
         fn run(case: Case, result: *anyerror!void) void {
             result.* = switch (case.family) {
-                inline else => |family| compare(@tagName(family), case.format, case.id),
+                inline else => |family| compare(@tagName(family), case.format, case.id, case.cache),
             };
         }
     };

@@ -47,6 +47,8 @@ zig build -Doptimize=ReleaseFast -Dmlx=/opt/homebrew
 - Runs Qwen3 and Ministral 3 models from GGUF files.
 - Runs Q4_K_M, Q5_K_M and Q8_0 files. Q4_K_M writes fastest.
 - Needs no other library on Linux.
+- Answers chat apps through a server with the OpenAI chat API.
+- Holds conversations in the terminal, and continues them later.
 - Speeds up text that repeats itself, such as code edits.
 - Lets a small model speed up a larger one.
 - Reserves all its memory before it starts, and says so when a model does not fit.
@@ -68,6 +70,18 @@ Ask a question:
 ```
 
 ## Usage
+
+Have a conversation in the terminal, and continue it the next time:
+
+```bash
+zlama chat -m Ministral-3-3B-Instruct-2512-Q4_K_M.gguf --session talk.zlama
+```
+
+Serve chat apps at `http://127.0.0.1:8080/v1` ([what it supports](specs/009-server/contract.md)):
+
+```bash
+zlama serve -m Ministral-3-3B-Instruct-2512-Q4_K_M.gguf
+```
 
 Speed up a large model with a small one from the same family:
 
@@ -93,6 +107,8 @@ These are the options of `generate` that you are most likely to need. The [comma
 | `-n, --max-tokens <n>` | Stops after this many tokens |
 | `-c, --context <n>` | Sets how many tokens the prompt and the answer can use together (default 4096) |
 | `-t, --threads <n>` | Sets the number of threads |
+| `--temperature <t>` | Varies the answers. The default of 0 always takes the best token |
+| `--cache-type q8_0` | Halves the memory for the context and speeds up long ones, a little less exactly |
 | `--draft-model <file>` | Speeds up the model with a smaller one |
 | `--backend mlx` | Runs on the GPU of a Mac |
 

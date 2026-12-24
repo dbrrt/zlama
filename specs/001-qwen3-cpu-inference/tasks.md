@@ -133,7 +133,7 @@ the result of all of them together.
 - [X] T040 [US3] Add packed matrix kernels for one activation row (generation) in `src/kernels/x86.zig`, with a scalar version of the same operation in `src/kernels/scalar.zig`
 - [X] T041 [US3] Add packed matrix kernels for several activation rows (prompt processing) in `src/kernels/x86.zig`, and process prompts in batches of 512 in `src/forward.zig`
 - [X] T042 [US3] Add SIMD versions of the remaining operations that the profile shows to matter (attention over the F16 cache, softmax, SiLU, RMS norm, rotary encoding) in `src/kernels/x86.zig`
-- [ ] T043 [US3] Choose the default thread counts for both phases from a measured sweep, in `src/threads.zig`
+- [X] T043 [US3] Choose the default thread counts for both phases from a measured sweep, in `src/threads.zig`
 - [ ] T044 [US3] On an idle machine, run `tools/compare_bench.sh` and record SC-003 to SC-006 in `specs/001-qwen3-cpu-inference/benchmarks.md`. If a target is missed, profile again and add tasks; do not change the target
 
 **Checkpoint**: SC-002 still passes and SC-003 to SC-007 are met.
@@ -149,8 +149,8 @@ together with Q5_K. They are not part of this feature any more, and their number
 
 ## Phase 7: Polish & Cross-Cutting Concerns
 
-- [ ] T049 [P] Review `src/gguf.zig`, `src/model.zig` and `src/tokenizer.zig` for unchecked arithmetic on file data, and add a fuzz test for the parser in `tests/gguf_damaged.zig`
-- [ ] T050 [P] Test the edge cases listed in `spec.md` that no earlier task covers, in `tests/edge_cases.zig`
+- [ ] T049 [P] Review `src/gguf.zig`, `src/model.zig` and `src/tokenizer.zig` for unchecked arithmetic on file data, and add a fuzz test for the parser in `tests/gguf_damaged.zig` (the fuzz test is in `tests/untrusted.zig`, with all checks of ReleaseSafe on; the review is open)
+- [ ] T050 [P] Test the edge cases listed in `spec.md` that no earlier task covers, in `tests/edge_cases.zig` (all were tried by hand on 2026-12-24 and behave as specified; the tests are open)
 - [ ] T051 Check SC-009 from a fresh clone, and update `README.md` with usage and measured results that link to `specs/001-qwen3-cpu-inference/benchmarks.md`
 - [ ] T052 Run every step of `specs/001-qwen3-cpu-inference/quickstart.md`, and correct the guide or the program where they disagree
 

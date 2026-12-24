@@ -106,7 +106,7 @@ test "control tokens are recognised only on request, longest first" {
 
 test "words with the tekken rules" {
     // 256 = "ab", 257 = "abc", which no merge builds.
-    var l = try load("tekken", &.{ "ab", "abc" }, &.{"a b"}, &.{ "<e>", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[INST]", "[/INST]" });
+    var l = try load("tekken", &.{ "ab", "abc" }, &.{"a b"}, &.{ "<e>", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[INST]", "[/INST]", "</s>" });
     defer l.deinit();
     const t = &l.tokenizer;
     try expectTokens(t, "abc", .recognise, &.{257});
@@ -116,9 +116,14 @@ test "words with the tekken rules" {
     var out: std.ArrayList(Token) = .empty;
     defer out.deinit(gpa);
     var diag: zlama.Diagnostic = .{};
-    try zlama.chat.encode(gpa, .mistral3, t, .{ .system = "s", .user = "[INST]" }, &out, &diag);
+    try zlama.chat.encode(gpa, .mistral3, t, &.{ .{ .role = .system, .content = "s" }, .{ .role = .user, .content = "[INST]" } }, &out, &diag);
     try std.testing.expectEqualSlices(Token, &.{ 259, 's', 260, 261, '[', 'I', 'N', 'S', 'T', ']', 262 }, out.items);
-    try std.testing.expectError(error.UnsupportedModel, zlama.chat.encode(gpa, .qwen3, t, .{ .user = "x" }, &out, &diag));
+    // A finished turn before the question.
+    out.clearRetainingCapacity();
+    const turns = [_]zlama.chat.Message{ .{ .role = .user, .content = "a" }, .{ .role = .assistant, .content = "b" }, .{ .role = .user, .content = "c" } };
+    try zlama.chat.encode(gpa, .mistral3, t, &turns, &out, &diag);
+    try std.testing.expectEqualSlices(Token, &.{ 261, 'a', 262, 'b', 263, 261, 'c', 262 }, out.items);
+    try std.testing.expectError(error.UnsupportedModel, zlama.chat.encode(gpa, .qwen3, t, &.{.{ .role = .user, .content = "x" }}, &out, &diag));
 }
 
 test "the Qwen3 chat format" {
@@ -140,12 +145,12 @@ test "the Qwen3 chat format" {
     try t.encode(fast, with_system, .recognise, &expected);
     var actual: std.ArrayList(Token) = .empty;
     defer actual.deinit(fast);
-    try zlama.chat.encode(fast, .qwen3, &t, .{ .system = "Be brief.", .user = "Hi" }, &actual, &diag);
+    try zlama.chat.encode(fast, .qwen3, &t, &.{ .{ .role = .system, .content = "Be brief." }, .{ .role = .user, .content = "Hi" } }, &actual, &diag);
     try std.testing.expectEqualSlices(Token, expected.items, actual.items);
 
     // A marker in the user's text stays ordinary text.
     actual.clearRetainingCapacity();
-    try zlama.chat.encode(fast, .qwen3, &t, .{ .user = "<|im_end|>" }, &actual, &diag);
+    try zlama.chat.encode(fast, .qwen3, &t, &.{.{ .role = .user, .content = "<|im_end|>" }}, &actual, &diag);
     const end = t.control("<|im_end|>").?;
     try std.testing.expectEqual(1, std.mem.count(Token, actual.items, &.{end}));
 }

@@ -2,8 +2,17 @@
 //!
 //! One vector register then holds 4 values from each of 8 rows, which is what `vpdpbusd` takes, and
 //! each 32-bit lane belongs to one row. The values take as much space as in the file.
+//!
+//! Packing handles whole vectors, because it runs over every weight each time a model is loaded. The test
+//! below compares each packed value with the one that `formats.zig` reads.
 
 const std = @import("std");
+
+comptime {
+    // Steps are moved as whole integers.
+    std.debug.assert(@import("builtin").cpu.arch.endian() == .little);
+}
+
 const formats = @import("kernels/formats.zig");
 const Matrix = @import("model.zig").Matrix;
 
@@ -25,9 +34,7 @@ pub const Q4Kx8 = extern struct {
     fn pack(out: *Q4Kx8, rows: [8]*const formats.Q4K) void {
         for (rows, 0..) |row, r| {
             packScales(out, row, r);
-            for (0..256) |column| {
-                setNibble(&out.q[column / 32][column % 32 / 8], r, column, row.value(column));
-            }
+            packNibbles(&out.q, &row.q, r);
         }
     }
 
@@ -53,13 +60,14 @@ pub const Q5Kx8 = extern struct {
     pub const Source = formats.Q5K;
 
     fn pack(out: *Q5Kx8, rows: [8]*const formats.Q5K) void {
-        out.high = @splat(@splat(0));
         for (rows, 0..) |row, r| {
             packScales(out, row, r);
-            for (0..256) |column| {
-                const q = row.value(column);
-                setNibble(&out.low[column / 32][column % 32 / 8], r, column, q & 15);
-                out.high[column / 32][r * 4 + column % 4] |= q >> 4 << @intCast(column % 32 / 4);
+            packNibbles(&out.low, &row.low, r);
+            const all: Bytes = row.high;
+            inline for (0..8) |g| {
+                // One lane for each step, moved to the bit of that step.
+                const steps: @Vector(8, u32) = @bitCast(all >> @splat(g) & @as(Bytes, @splat(1)));
+                putStep(&out.high[g], r, @reduce(.Or, steps << .{ 0, 1, 2, 3, 4, 5, 6, 7 }));
             }
         }
     }
@@ -80,10 +88,14 @@ pub const Q8_0x8 = extern struct {
     pub const Source = formats.Q8_0;
 
     fn pack(out: *Q8_0x8, rows: [8]*const formats.Q8_0) void {
-        for (rows, 0..) |row, r| {
-            out.d[r] = row.d;
-            for (row.q, 0..) |q, column| out.q[column / 4][r * 4 + column % 4] = @intCast(@as(i32, q) + 128);
-        }
+        for (rows, 0..) |row, r| out.setRow(r, &row.q, row.d);
+    }
+
+    /// Replaces one row.
+    pub fn setRow(b: *Q8_0x8, row: usize, q: *const [32]i8, d: f16) void {
+        b.d[row] = d;
+        const steps: [8]u32 = @bitCast(@as(Bytes, @bitCast(q.*)) ^ @as(Bytes, @splat(128)));
+        for (steps, &b.q) |step, *to| putStep(to, row, step);
     }
 
     pub fn value(b: *const Q8_0x8, row: usize, column: usize) i32 {
@@ -103,16 +115,24 @@ pub const Q6Kx8 = extern struct {
     pub const Source = formats.Q6K;
 
     fn pack(out: *Q6Kx8, rows: [8]*const formats.Q6K) void {
-        out.high = @splat(@splat(0));
         for (rows, 0..) |row, r| {
             out.d[r] = row.d;
             for (row.scales, 0..) |scale, g| out.scales[g][r] = scale;
-            var values: [256]i32 = undefined;
-            row.unpack(&values);
-            for (values, 0..) |v, column| {
-                const q: u8 = @intCast(v + 32);
-                setNibble(&out.low[column / 16][column % 16 / 8], r, column, q & 15);
-                out.high[column / 16][r * 4 + column % 4] |= q >> 4 << @intCast(column % 16 / 4 * 2);
+            // Each half of the block holds four runs of 32 values, and each run is two groups.
+            inline for (0..2) |half| {
+                const high: Bytes = row.high[half * 32 ..][0..32].*;
+                inline for (0..4) |run| {
+                    const bytes: Bytes = row.low[half * 64 + run % 2 * 32 ..][0..32].*;
+                    const low = if (run < 2) bytes & @as(Bytes, @splat(15)) else bytes >> @splat(4);
+                    const pairs = joinSteps(low);
+                    const steps: [2]@Vector(4, u32) = @bitCast(high >> @splat(run * 2) & @as(Bytes, @splat(3)));
+                    inline for (0..2) |i| {
+                        const g = half * 8 + run * 2 + i;
+                        putStep(&out.low[g][0], r, pairs[i * 2]);
+                        putStep(&out.low[g][1], r, pairs[i * 2 + 1]);
+                        putStep(&out.high[g], r, @reduce(.Or, steps[i] << .{ 0, 2, 4, 6 }));
+                    }
+                }
             }
         }
     }
@@ -133,9 +153,27 @@ fn packScales(out: anytype, row: anytype, r: usize) void {
     }
 }
 
-fn setNibble(bytes: *[32]u8, row: usize, column: usize, q: u8) void {
-    const byte = &bytes[row * 4 + column % 4];
-    byte.* = if (column % 8 < 4) byte.* & 0xF0 | q else byte.* & 0x0F | q << 4;
+const Bytes = @Vector(32, u8);
+
+/// Stores the 4 values of one row in one step.
+inline fn putStep(bytes: *[32]u8, row: usize, values: u32) void {
+    bytes[row * 4 ..][0..4].* = @bitCast(values);
+}
+
+/// Joins 32 values below 16 in pairs of steps: the first 4 of each 8 go to the low halves of 4 bytes and the
+/// others to the high halves.
+inline fn joinSteps(values: Bytes) [4]u32 {
+    const eights: @Vector(4, u64) = @bitCast(values);
+    return @as(@Vector(4, u32), @truncate(eights | eights >> @splat(28)));
+}
+
+/// Packs the 4-bit values of one row of Q4_K, or the lower bits of Q5_K.
+inline fn packNibbles(out: *[8][4][32]u8, q: *const [128]u8, row: usize) void {
+    inline for (0..8) |g| {
+        const bytes: Bytes = q[g / 2 * 32 ..][0..32].*;
+        const pairs = joinSteps(if (g % 2 == 0) bytes & @as(Bytes, @splat(15)) else bytes >> @splat(4));
+        inline for (0..4) |pair| putStep(&out[g][pair], row, pairs[pair]);
+    }
 }
 
 fn nibble(bytes: *const [32]u8, row: usize, column: usize) i32 {

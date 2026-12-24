@@ -1,6 +1,6 @@
 # Roadmap: Mistral Models and Optimisation Waves
 
-**Date**: 2026-12-22. **Status**: waves 1 to 5 are mostly built; waves 7 to 11 are a proposal. Each wave
+**Date**: 2026-12-22. **Status**: waves 1 to 5 are mostly built, and so are waves 7 to 26. Each wave
 becomes its own Spec Kit feature, unless it is marked otherwise. Speed limits below are calculated, not
 measured (see "Numbers").
 
@@ -27,21 +27,37 @@ Q6_K, the formats zlama already reads, so every kernel written for Qwen3 serves 
 | 3, fast products (001) | Yes | Faster than llama.cpp in every test, but measured on a busy machine |
 | 4, Q5_K and Q8_0 (003) | Yes | Q5_K_M passes `verify`. Q8_0 does not: one mismatch with the fast kernels and two with `--scalar`, explained as rounding in attention |
 | 5, speculative decoding (004) | Yes, with a draft model and from repeats | No spec of its own, and no comparison with the speculative decoding of llama.cpp |
-| 5, compact cache (005) | No | Now wave 10 |
+| 5, compact cache (005) | Now wave 10 | |
 | MLX on the Mac (006) | Yes, verified for both Q4_K_M models | The speed target |
 
-## Next waves
+## Waves 7 to 26
 
-| Wave | What you get | Size | Needs |
-|------|--------------|------|-------|
-| 7. Prove it | Results on the CPU that are known to be right | Small | An idle machine for the benchmarks |
-| 8. Server (009) | zlama in place of `llama-server` for chat apps | Medium | Wave 7 for the model that is served |
-| 9. Sampling (010) | Varied answers: temperature, top-k, top-p, seed | Small | Wave 8, to be useful |
-| 10. Compact cache (005) | Faster long conversations, half the cache memory | Medium | Wave 7, long prompt |
-| 11. Larger models (011) | Ministral 3 8B and 14B verified, Devstral Small 2 24B | Small, unless Devstral differs | Wave 7 |
+Built on 2026-12-24. Speeds are in [the benchmarks](013-speed/benchmarks.md), which were measured on a busy machine.
 
-Wave 7 comes first because of principle II of the constitution. Waves 8 and 10 change different files and can
-run at the same time.
+| Wave | What you get | State |
+|------|--------------|-------|
+| 7. Prove it | Tests on GitHub for every push, on three processor targets | Workflow written, but it has not run on GitHub yet. Benchmarks on an idle machine are open |
+| 8. Server ([009](009-server/spec.md)) | `zlama serve`, a part of the OpenAI chat API | Built. Not tried with the official client |
+| 9. Sampling ([010](010-sampling/spec.md)) | Temperature, top-k, top-p, min-p, seed | Built |
+| 10. Compact cache ([005](005-compact-cache/spec.md)) | `--cache-type q8_0` | Built. Passes `verify`, and is faster with 8,000 tokens; 32,768 not measured |
+| 11. Larger models ([011](011-larger-models/spec.md)) | Ministral 3 14B checked | 14B passes `verify`. 8B and Devstral are open: not downloaded |
+| 12. Fast packing | A quicker start | Built, faster |
+| 13. Attention on all threads | Faster writing with long contexts | Built, faster |
+| 14. Growing repeats | Faster copying of long passages | Built, faster in 2 runs of one text |
+| 15. Threads for writing | A better default | Built, faster |
+| 16. `bench --depth` | Speed with a full cache | Built |
+| 17. Prompt reuse | A new turn processes only what is new | Built |
+| 18. Conversations of several turns | Any number of messages, in both chat formats | Built |
+| 19. `zlama chat` ([012](012-conversations/spec.md)) | A conversation in the terminal | Built |
+| 20. Stop texts | `--stop`, and `stop` in requests | Built |
+| 21. Saved sessions | `--session` | Built, CPU only |
+| 22. Server slots | Several conversations stay in memory | Built |
+| 23. Forgetting the oldest turns | Conversations without end | Built, in `chat` only |
+| 24. `zlama score` | How well a model predicts a text | Built, CPU only |
+| 25. Damaged input | 4,000 models with random damage are loaded and run; damaged sessions | Built |
+| 26. Faster tests | One program with optimisation: about a minute instead of 4 | Built |
+
+The sections below are the original plans of waves 7 to 11.
 
 ### Wave 7: prove it (features 001, 002 and 003)
 

@@ -40,6 +40,8 @@ pub const Kernels = struct {
     dotF32: *const fn (a: []const f32, b: []const f32) f32,
     dotKeys: *const fn (keys: []const f16, size: usize, queries: Rows, scale: f32, out: Rows) void,
     mixValues: *const fn (values: []const f16, size: usize, weights: Rows, out: Rows) void,
+    dotKeysQ80: *const fn (groups: []const pack.Q8_0x8, queries: []const Q80, scale: f32, out: Rows) void,
+    mixValuesQ80: *const fn (values: []const formats.Q8_0, size: usize, weights: Rows, out: Rows) void,
     toF16: *const fn (x: []const f32, out: []f16) void,
     rmsNorm: *const fn (x: []const f32, weights: []const f32, epsilon: f32, out: []f32) void,
     rotaryAngles: *const fn (position: u32, base: f32, scaling: ?PositionScaling, cos: []f32, sin: []f32) void,

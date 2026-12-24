@@ -46,6 +46,9 @@ pub const Report = struct {
     /// The size of the weights, like `model_size` in llama-bench.
     model_bytes: u64,
     scalar: bool,
+    /// How the cache is stored, and the tokens in it before each test.
+    cache_type: []const u8,
+    depth: u32,
     /// What did the calculations: "cpu", or for example "MLX on Metal, f16".
     backend: []const u8,
     tests: []const Test,
@@ -64,7 +67,7 @@ pub const Report = struct {
         for (report.cpu_features, 0..) |feature, i| {
             try out.print("{s}{s}", .{ if (i > 0) " " else "", feature });
         }
-        try out.print(")\nmodel:    {s}, {d:.2} GiB\n\n", .{ report.model_file, session.gib(report.model_bytes) });
+        try out.print(")\nmodel:    {s}, {d:.2} GiB\ncache:    {s}, {d} tokens before each test\n\n", .{ report.model_file, session.gib(report.model_bytes), report.cache_type, report.depth });
         try out.print("{s:<12}{s:>8}{s:>9}{s:>13}{s:>20}\n", .{ "test", "tokens", "threads", "repetitions", "tokens/s" });
         for (report.tests) |t| {
             try out.print("{s:<12}{d:>8}{d:>9}{d:>13}{d:>11.2} ± {d:.2}\n", .{
@@ -128,8 +131,8 @@ fn runTests(
     for ([_]Kind{ .prompt, .generation }, [_]u32{ options.prompt_tokens, options.gen_tokens }) |kind, tokens| {
         if (tokens == 0) continue;
         const samples = try arena.alloc(f64, options.repetitions);
-        measure(io, gpa, model, backend.engine, kind, tokens, samples, diag) catch |err| return switch (@as(anyerror, err)) {
-            error.ContextTooLarge => .usage,
+        measure(io, gpa, model, backend.engine, options, kind, tokens, samples, diag) catch |err| return switch (@as(anyerror, err)) {
+            error.ContextTooLarge, error.UnsupportedCache => .usage,
             error.OutOfMemory => .out_of_memory,
             error.Interrupted => .interrupted,
             else => .failure,
@@ -146,6 +149,8 @@ fn runTests(
         .model_file = options.model,
         .model_bytes = model.weightBytes(),
         .scalar = backend.scalar,
+        .cache_type = if (options.backend == .mlx) "backend" else @tagName(options.cache_type orelse .f16),
+        .depth = options.depth,
         .backend = backend.name,
         .tests = tests.items,
     };
@@ -164,6 +169,7 @@ fn measure(
     gpa: std.mem.Allocator,
     model: *const Model,
     engine: anytype,
+    options: args.Bench,
     kind: Kind,
     tokens: u32,
     samples: []f64,
@@ -172,14 +178,15 @@ fn measure(
     // Like llama-bench, each test has a context that is just large enough.
     if (@TypeOf(engine) == *runtime.Runtime) {
         var session_options: session.Options = .on(engine);
-        session_options.context = tokens;
+        session_options.context = tokens + options.depth;
+        session_options.cache_format = options.cache_type orelse .f16;
         var s: session.Session = try .init(gpa, model, engine.kernels, session_options, diag);
         defer s.deinit(gpa);
-        return time(io, gpa, model, &s, kind, tokens, samples, diag);
+        return time(io, gpa, model, &s, kind, options.depth, tokens, samples, diag);
     }
-    var s: mlx.backend.Session = try .init(gpa, engine, .{ .context = tokens }, diag);
+    var s: mlx.backend.Session = try .init(gpa, engine, .{ .context = tokens + options.depth }, diag);
     defer s.deinit();
-    return time(io, gpa, model, &s, kind, tokens, samples, diag);
+    return time(io, gpa, model, &s, kind, options.depth, tokens, samples, diag);
 }
 
 fn time(
@@ -188,6 +195,7 @@ fn time(
     model: *const Model,
     s: anytype,
     kind: Kind,
+    depth: u32,
     tokens: u32,
     samples: []f64,
     diag: *Diagnostic,
@@ -201,18 +209,19 @@ fn time(
     for (input) |*token| token.* = prng.random().uintLessThan(Token, model.settings.vocabulary);
 
     // llama-bench warms up with the whole prompt, or with one generated token.
-    try process(s, kind, if (kind == .prompt) input else input[0..1]);
+    try process(s, kind, depth, if (kind == .prompt) input else input[0..1]);
     for (samples) |*sample| {
         const start = std.Io.Clock.awake.now(io);
-        try process(s, kind, input);
+        try process(s, kind, depth, input);
         const elapsed: f64 = @floatFromInt(@max(1, start.untilNow(io, .awake).nanoseconds));
         sample.* = @as(f64, @floatFromInt(tokens)) * std.time.ns_per_s / elapsed;
     }
 }
 
-/// Processes `input` in an empty context: all at once as a prompt, or one token at a time.
-fn process(s: anytype, kind: Kind, input: []const Token) !void {
-    s.position = 0;
+/// Processes `input` after `depth` tokens: all at once as a prompt, or one token at a time. The cache for
+/// the earlier tokens is not calculated, because its values do not affect the speed.
+fn process(s: anytype, kind: Kind, depth: u32, input: []const Token) !void {
+    s.position = depth;
     switch (kind) {
         .prompt => _ = try s.process(input),
         .generation => for (0..input.len) |i| {
@@ -286,6 +295,8 @@ const example: Report = .{
     .model_file = "a \"b\".gguf",
     .model_bytes = 1 << 30,
     .scalar = true,
+    .cache_type = "f16",
+    .depth = 0,
     .backend = "cpu",
     .tests = &.{
         .{ .kind = .prompt, .tokens = 512, .threads = 14, .tokens_per_second = &.{ 1.5, 2.5 }, .mean = 2, .stddev = 0.7 },
@@ -302,7 +313,7 @@ test "JSON has the fields of the contract" {
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.written(), .{});
     defer parsed.deinit();
     const root = parsed.value.object;
-    try expectKeys(root, &.{ "zlama_commit", "build_mode", "cpu_features", "cpu", "model_file", "model_bytes", "scalar", "backend", "tests" });
+    try expectKeys(root, &.{ "zlama_commit", "build_mode", "cpu_features", "cpu", "model_file", "model_bytes", "scalar", "cache_type", "depth", "backend", "tests" });
     try std.testing.expectEqualStrings("a \"b\".gguf", root.get("model_file").?.string);
     try std.testing.expectEqual(1 << 30, root.get("model_bytes").?.integer);
     try std.testing.expect(root.get("scalar").?.bool);

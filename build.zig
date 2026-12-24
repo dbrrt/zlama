@@ -29,22 +29,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    zlama.addOptions("build_options", options);
-    if (mlx_prefix) |prefix| {
-        const include: std.Build.LazyPath = .{ .cwd_relative = b.pathJoin(&.{ prefix, "include" }) };
-        const lib: std.Build.LazyPath = .{ .cwd_relative = b.pathJoin(&.{ prefix, "lib" }) };
-        const header = b.addTranslateC(.{
-            .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ prefix, "include/mlx/c/mlx.h" }) },
-            .target = target,
-            .optimize = optimize,
-        });
-        header.addIncludePath(include);
-        zlama.addImport("mlx_c", header.createModule());
-        zlama.addLibraryPath(lib);
-        zlama.addRPath(lib);
-        zlama.linkSystemLibrary("mlxc", .{});
-        zlama.link_libc = true;
-    }
+    configure(b, zlama, options, mlx_prefix);
 
     // Zig's own x86-64 backend cannot assemble the AVX-VNNI instructions that the kernels use, so
     // every artifact is built with LLVM, including debug and test builds.
@@ -67,23 +52,51 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all tests");
     // No test runs the program itself, so at least compile it.
     test_step.dependOn(&exe.step);
-    const unit = b.addTest(.{ .name = "unit", .root_module = zlama, .use_llvm = true });
-    const run_unit = b.addRunArtifact(unit);
-    // It reads tests/reference, so an earlier result does not hold after a change there.
-    run_unit.has_side_effects = true;
-    test_step.dependOn(&run_unit.step);
+    // Without optimisation, the scalar calculations take minutes. ReleaseSafe keeps all checks.
+    const test_optimize = b.option(std.builtin.OptimizeMode, "test-optimize", "Optimisation of the tests (default: ReleaseSafe)") orelse .ReleaseSafe;
+    const tested = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = test_optimize,
+    });
+    configure(b, tested, options, mlx_prefix);
+    const filters = b.option([]const []const u8, "test-filter", "Run only tests whose name contains this") orelse &.{};
+    // The tests in tests/ are one program, so that the library is compiled only once for them.
+    const all = b.createModule(.{
+        .root_source_file = b.path("tests/all.zig"),
+        .target = target,
+        .optimize = test_optimize,
+        .imports = &.{.{ .name = "zlama", .module = tested }},
+    });
+    all.addOptions("test_options", test_options);
+    for ([_][]const u8{ "unit", "all" }, [_]*std.Build.Module{ tested, all }) |name, module| {
+        const t = b.addTest(.{ .name = name, .root_module = module, .use_llvm = true, .filters = filters });
+        const run_test = b.addRunArtifact(t);
+        // Some read tests/reference, so an earlier result does not hold after a change there.
+        run_test.has_side_effects = true;
+        test_step.dependOn(&run_test.step);
+    }
+}
 
-    const names = [_][]const u8{ "gguf_damaged", "model_loading", "no_alloc", "vocabulary", "kernels_diff", "engine", "speculative", "mlx" };
-    for (names[0 .. names.len - @intFromBool(mlx_prefix == null)]) |name| {
-        const module = b.createModule(.{
-            .root_source_file = b.path(b.fmt("tests/{s}.zig", .{name})),
+/// Adds what the library needs besides its own files.
+fn configure(b: *std.Build, zlama: *std.Build.Module, options: *std.Build.Step.Options, mlx_prefix: ?[]const u8) void {
+    zlama.addOptions("build_options", options);
+    const target = zlama.resolved_target.?;
+    const optimize = zlama.optimize.?;
+    if (mlx_prefix) |prefix| {
+        const include: std.Build.LazyPath = .{ .cwd_relative = b.pathJoin(&.{ prefix, "include" }) };
+        const lib: std.Build.LazyPath = .{ .cwd_relative = b.pathJoin(&.{ prefix, "lib" }) };
+        const header = b.addTranslateC(.{
+            .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ prefix, "include/mlx/c/mlx.h" }) },
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "zlama", .module = zlama }},
         });
-        module.addOptions("test_options", test_options);
-        const t = b.addTest(.{ .name = name, .root_module = module, .use_llvm = true });
-        test_step.dependOn(&b.addRunArtifact(t).step);
+        header.addIncludePath(include);
+        zlama.addImport("mlx_c", header.createModule());
+        zlama.addLibraryPath(lib);
+        zlama.addRPath(lib);
+        zlama.linkSystemLibrary("mlxc", .{});
+        zlama.link_libc = true;
     }
 }
 

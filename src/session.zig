@@ -2,11 +2,13 @@
 
 const std = @import("std");
 const Diagnostic = @import("Diagnostic.zig");
+const formats = @import("kernels/formats.zig");
 const forward = @import("forward.zig");
 const Kernels = @import("kernels/kernels.zig").Kernels;
 const Q8K = @import("kernels/kernels.zig").Q8K;
 const Q80 = @import("kernels/kernels.zig").Q80;
 const Model = @import("model.zig").Model;
+const pack = @import("pack.zig");
 const Pool = @import("threads.zig").Pool;
 const Runtime = @import("runtime.zig").Runtime;
 const Token = @import("tokenizer.zig").Token;
@@ -14,7 +16,11 @@ const Token = @import("tokenizer.zig").Token;
 pub const default_context = 4096;
 pub const default_batch = 512;
 
+/// How keys and values are stored. Q8_0 takes about half the memory of F16, and changes the scores slightly.
+pub const CacheFormat = enum { f16, q8_0 };
+
 pub const Options = struct {
+    cache_format: CacheFormat = .f16,
     /// Null means 4,096 tokens, or the model's limit if that is smaller.
     context: ?u32 = null,
     batch: u32 = default_batch,
@@ -46,10 +52,14 @@ pub const Session = struct {
     threads_batch: usize,
     /// Number of tokens in the cache.
     position: u32 = 0,
+    cache_format: CacheFormat,
 
-    /// Indexed by layer, then key/value head, then position; see `cacheRow`.
+    /// Indexed by layer, then key/value head, then position; see `cacheRows`. Empty with Q8_0.
     cached_keys: []f16,
     cached_values: []f16,
+    /// The same with Q8_0; see `keyGroups` and `valueRows`. Empty with F16.
+    cached_key_groups: []pack.Q8_0x8,
+    cached_value_blocks: []formats.Q8_0,
     /// The output scores of the last processed tokens, one row of the vocabulary's size for each.
     scores: []f32,
 
@@ -66,14 +76,17 @@ pub const Session = struct {
     up: []f32,
     cos: []f32,
     sin: []f32,
-    /// Rows of the context's size: for each thread, one for each token that it handles at once.
+    /// For each thread, a row for each query that it handles at once.
     attention_weights: []f32,
+    attention_queries: []f32,
+    attention_results: []f32,
+    attention_quantized: []Q80,
     /// The input of a product in the forms of `Format.InputForm`. Only those that the model
     /// uses have memory.
     quantized: []Q8K,
     quantized_q8_0: []Q80,
 
-    pub const InitError = error{ ContextTooLarge, OutOfMemory };
+    pub const InitError = error{ ContextTooLarge, UnsupportedCache, OutOfMemory };
 
     /// Reserves all memory. `model` and `kernels` must outlive the session.
     pub fn init(
@@ -92,12 +105,15 @@ pub const Session = struct {
         s.context = context;
         s.batch = std.math.clamp(options.batch, 1, context);
         s.position = 0;
+        s.cache_format = options.cache_format;
+        if (s.cache_format == .q8_0 and model.settings.head_size % 32 != 0)
+            return diag.fail(error.UnsupportedCache, "a Q8_0 cache needs heads of a multiple of 32 values, not {d}", .{model.settings.head_size});
         s.pool = options.pool;
         s.threads = options.threads;
         s.threads_batch = options.threads_batch;
         s.score_rows = std.math.clamp(options.score_rows, 1, s.batch);
 
-        const sizes: Sizes = .init(model, s.context, s.batch, s.score_rows, @max(s.threads, s.threads_batch));
+        const sizes: Sizes = .init(model, s.cache_format, s.context, s.batch, s.score_rows, @max(s.threads, s.threads_batch));
         var done: usize = 0;
         errdefer inline for (buffers, 0..) |name, i| {
             if (i < done) gpa.free(@field(s, name));
@@ -123,7 +139,7 @@ pub const Session = struct {
     pub fn requiredBytes(model: *const Model, options: Options) u64 {
         const c = options.context orelse @min(default_context, model.settings.context_limit);
         const batch = std.math.clamp(options.batch, 1, @max(1, c));
-        return Sizes.init(model, c, batch, options.score_rows, @max(options.threads, options.threads_batch)).bytes();
+        return Sizes.init(model, options.cache_format, c, batch, options.score_rows, @max(options.threads, options.threads_batch)).bytes();
     }
 
     /// Adds `tokens` to the context, and returns the scores for the token that follows them. The
@@ -156,6 +172,45 @@ pub const Session = struct {
         const c = &s.model.settings;
         const row = (layer * c.kv_heads + head) * s.context + position;
         return cache[row * c.head_size ..][0 .. count * c.head_size];
+    }
+
+    /// Takes over the first `count` positions of a session with the same model, context and cache format.
+    pub fn copyCache(s: *Session, from: *const Session, count: usize) void {
+        std.debug.assert(s.model == from.model and s.context == from.context and s.cache_format == from.cache_format);
+        std.debug.assert(count <= from.position);
+        for (0..s.model.layers.len) |layer| for (0..s.model.settings.kv_heads) |head| switch (s.cache_format) {
+            .f16 => {
+                @memcpy(s.cacheRows(s.cached_keys, layer, head, 0, count), from.cacheRows(from.cached_keys, layer, head, 0, count));
+                @memcpy(s.cacheRows(s.cached_values, layer, head, 0, count), from.cacheRows(from.cached_values, layer, head, 0, count));
+            },
+            .q8_0 => {
+                const groups = std.math.divCeil(usize, count, 8) catch unreachable;
+                @memcpy(s.keyGroups(layer, head, 0, groups), from.keyGroups(layer, head, 0, groups));
+                @memcpy(s.valueRows(layer, head, 0, count), from.valueRows(layer, head, 0, count));
+            },
+        };
+        s.position = @intCast(count);
+    }
+
+    /// The keys of one head in Q8_0, for `count` groups of 8 positions.
+    pub fn keyGroups(s: *const Session, layer: usize, head: usize, group: usize, count: usize) []pack.Q8_0x8 {
+        const c = &s.model.settings;
+        const blocks = c.head_size / 32;
+        const at = (layer * c.kv_heads + head) * (s.weightStride() / 8) + group;
+        return s.cached_key_groups[at * blocks ..][0 .. count * blocks];
+    }
+
+    /// Like `cacheRows`, for values in Q8_0.
+    pub fn valueRows(s: *const Session, layer: usize, head: usize, position: usize, count: usize) []formats.Q8_0 {
+        const c = &s.model.settings;
+        const blocks = c.head_size / 32;
+        const at = (layer * c.kv_heads + head) * s.context + position;
+        return s.cached_value_blocks[at * blocks ..][0 .. count * blocks];
+    }
+
+    /// The length of a row in `attention_weights`: the context in whole groups of 8 positions.
+    pub fn weightStride(s: *const Session) usize {
+        return std.mem.alignForward(usize, s.context, 8);
     }
 
     pub fn threadsFor(s: *const Session, tokens: usize) usize {
@@ -196,6 +251,8 @@ const buffers = blk: {
 const Sizes = struct {
     cached_keys: usize,
     cached_values: usize,
+    cached_key_groups: usize,
+    cached_value_blocks: usize,
     scores: usize,
     hidden: usize,
     normed: usize,
@@ -209,18 +266,26 @@ const Sizes = struct {
     cos: usize,
     sin: usize,
     attention_weights: usize,
+    attention_queries: usize,
+    attention_results: usize,
+    attention_quantized: usize,
     quantized: usize,
     quantized_q8_0: usize,
 
-    fn init(model: *const Model, context: u32, batch: u32, score_rows: usize, threads: usize) Sizes {
+    fn init(model: *const Model, format: CacheFormat, context: u32, batch: u32, score_rows: usize, threads: usize) Sizes {
         const c = &model.settings;
         const width: usize = c.width;
         const heads = @as(usize, c.heads) * c.head_size;
         const kv_heads = @as(usize, c.kv_heads) * c.head_size;
-        const cache = @as(usize, c.layers) * kv_heads * context;
+        const cache = if (format == .f16) @as(usize, c.layers) * kv_heads * context else 0;
+        const blocks = if (format == .q8_0) @as(usize, c.layers) * kv_heads / 32 else 0;
+        const stride = std.mem.alignForward(usize, context, 8);
+        const queries = threads * forward.Heads.rowsAtOnce(c, batch);
         return .{
             .cached_keys = cache,
             .cached_values = cache,
+            .cached_key_groups = blocks * (stride / 8),
+            .cached_value_blocks = blocks * context,
             .scores = @as(usize, c.vocabulary) * score_rows,
             .hidden = width * batch,
             .normed = width * batch,
@@ -233,7 +298,10 @@ const Sizes = struct {
             .up = @as(usize, c.ff_width) * batch,
             .cos = @as(usize, c.head_size / 2) * batch,
             .sin = @as(usize, c.head_size / 2) * batch,
-            .attention_weights = @as(usize, context) * threads * @min(batch, forward.Heads.group),
+            .attention_weights = stride * queries,
+            .attention_queries = queries * c.head_size,
+            .attention_results = queries * c.head_size,
+            .attention_quantized = if (format == .q8_0) queries * (c.head_size / 32) else 0,
             // For the longest vector that is multiplied by a quantised matrix.
             .quantized = if (model.usesInput(.q8k)) @max(width, heads, c.ff_width) / 256 * batch else 0,
             .quantized_q8_0 = if (model.usesInput(.q8_0)) @max(width, heads, c.ff_width) / 32 * batch else 0,

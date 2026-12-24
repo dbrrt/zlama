@@ -31,6 +31,17 @@ pub const Rows = struct {
         std.debug.assert(i < r.count);
         return r.data[i * r.stride ..][0..size];
     }
+
+    /// Only `count` of the rows, beginning with row `first`.
+    pub fn part(r: Rows, first: usize, count: usize) Rows {
+        std.debug.assert(first + count <= r.count);
+        return .{ .data = r.data + first * r.stride, .stride = r.stride, .count = count };
+    }
+
+    /// The same rows without their first `column` numbers.
+    pub fn from(r: Rows, column: usize) Rows {
+        return .{ .data = r.data + column, .stride = r.stride, .count = r.count };
+    }
 };
 
 /// 32 activation values, for products with Q8_0 weights: value = d * q.
@@ -247,6 +258,30 @@ pub fn mixValues(values: []const f16, size: usize, weights: Rows, out: Rows) voi
     const positions = values.len / size;
     for (0..weights.count) |r| for (weights.row(r, positions), 0..) |w, i| {
         for (out.row(r, size), values[i * size ..][0..size]) |*o, v| o.* += w * @as(f32, v);
+    };
+}
+
+/// Like `dotKeys`, for keys in Q8_0 that are packed in groups of 8 and queries that lie one after another.
+/// Writes a result for each place in the groups.
+pub fn dotKeysQ80(groups: []const pack.Q8_0x8, queries: []const Q80, scale: f32, out: Rows) void {
+    const blocks = queries.len / out.count;
+    for (0..groups.len / blocks) |g| {
+        packedQ80(groups[g * blocks ..][0..blocks], queries.ptr, out.count, out.data + g * 8, out.stride);
+        for (0..out.count) |r| for (out.row(r, g * 8 + 8)[g * 8 ..]) |*o| {
+            o.* *= scale;
+        };
+    }
+}
+
+/// Like `mixValues`, for values in Q8_0.
+pub fn mixValuesQ80(values: []const formats.Q8_0, size: usize, weights: Rows, out: Rows) void {
+    const blocks = size / 32;
+    for (0..weights.count) |r| for (weights.row(r, values.len / blocks), 0..) |w, i| {
+        for (values[i * blocks ..][0..blocks], 0..) |*block, b| {
+            var decoded: [32]f32 = undefined;
+            block.decode(&decoded);
+            for (out.row(r, size)[b * 32 ..][0..32], decoded) |*o, v| o.* += w * v;
+        }
     };
 }
 

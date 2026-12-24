@@ -1,6 +1,7 @@
 //! Command-line options, as defined in specs/001-qwen3-cpu-inference/contracts/cli.md.
 
 const std = @import("std");
+const CacheFormat = @import("../session.zig").CacheFormat;
 const Diagnostic = @import("../Diagnostic.zig");
 
 pub const ExitCode = enum(u8) {
@@ -18,6 +19,9 @@ pub const Command = union(enum) {
     help,
     version,
     generate: Generate,
+    chat: Chat,
+    serve: Serve,
+    score: Score,
     bench: Bench,
     verify: Verify,
 };
@@ -41,6 +45,7 @@ const common_options = [_]Option{
     .{ .long = "--scalar", .field = "scalar" },
     .{ .long = "--backend", .field = "backend" },
     .{ .long = "--mlx-precision", .field = "mlx_precision" },
+    .{ .long = "--cache-type", .field = "cache_type" },
 };
 
 pub const Backend = enum { cpu, mlx };
@@ -53,8 +58,8 @@ fn checkBackend(options: anytype, diag: *Diagnostic) error{Usage}!void {
     switch (options.backend) {
         .cpu => if (options.mlx_precision != null)
             return diag.fail(error.Usage, "--mlx-precision requires --backend mlx", .{}),
-        .mlx => if (options.scalar or options.threads != null or options.threads_batch != null)
-            return diag.fail(error.Usage, "--scalar, --threads and --threads-batch have no effect with --backend mlx", .{}),
+        .mlx => if (options.scalar or options.threads != null or options.threads_batch != null or options.cache_type != null)
+            return diag.fail(error.Usage, "--scalar, --threads, --threads-batch and --cache-type have no effect with --backend mlx", .{}),
     }
 }
 
@@ -65,6 +70,7 @@ pub const Generate = struct {
     scalar: bool = false,
     backend: Backend = .cpu,
     mlx_precision: ?MlxPrecision = null,
+    cache_type: ?CacheFormat = null,
     prompt: ?[]const u8 = null,
     /// "-" means standard input.
     file: ?[]const u8 = null,
@@ -77,18 +83,38 @@ pub const Generate = struct {
     /// In percent.
     draft_min_probability: ?u32 = null,
     lookup_tokens: ?u32 = null,
+    /// 0 always takes the best token.
+    temperature: f32 = 0,
+    top_k: u32 = 40,
+    top_p: f32 = 0.95,
+    min_p: f32 = 0.05,
+    seed: ?u32 = null,
+    stop: ?[]const u8 = null,
+    /// The file that keeps the conversation.
+    session: ?[]const u8 = null,
 
-    const options = common_options ++ [_]Option{
+    const options = answer_options ++ [_]Option{
         .{ .short = "-p", .long = "--prompt", .field = "prompt" },
         .{ .short = "-f", .long = "--file", .field = "file" },
         .{ .long = "--chat", .field = "chat" },
         .{ .long = "--system", .field = "system" },
+        .{ .long = "--session", .field = "session" },
+    };
+
+    /// What `chat` and `serve` have too.
+    const answer_options = common_options ++ [_]Option{
         .{ .short = "-n", .long = "--max-tokens", .field = "max_tokens" },
         .{ .short = "-c", .long = "--context", .field = "context" },
         .{ .long = "--draft-model", .field = "draft_model" },
         .{ .long = "--draft-tokens", .field = "draft_tokens", .max = 32 },
         .{ .long = "--draft-min-probability", .field = "draft_min_probability", .min = 0, .max = 100 },
         .{ .long = "--lookup-tokens", .field = "lookup_tokens", .min = 0, .max = 32 },
+        .{ .long = "--temperature", .field = "temperature", .max = 10 },
+        .{ .long = "--top-k", .field = "top_k", .min = 0 },
+        .{ .long = "--top-p", .field = "top_p", .max = 1 },
+        .{ .long = "--min-p", .field = "min_p", .max = 1 },
+        .{ .long = "--seed", .field = "seed", .min = 0, .max = std.math.maxInt(u32) },
+        .{ .long = "--stop", .field = "stop" },
     };
 
     fn check(g: Generate, diag: *Diagnostic) error{Usage}!void {
@@ -98,8 +124,69 @@ pub const Generate = struct {
             return diag.fail(error.Usage, "--prompt and --file cannot be used together", .{});
         if (g.system != null and !g.chat)
             return diag.fail(error.Usage, "--system requires --chat", .{});
+        try g.checkAnswer(diag);
+    }
+
+    fn checkAnswer(g: Generate, diag: *Diagnostic) error{Usage}!void {
+        if (g.stop) |stop| if (stop.len == 0)
+            return diag.fail(error.Usage, "--stop is empty", .{});
+        if (g.session != null and g.backend == .mlx)
+            return diag.fail(error.Usage, "--session does not work with --backend mlx", .{});
         if (g.draft_model == null and (g.draft_tokens != null or g.draft_min_probability != null))
             return diag.fail(error.Usage, "--draft-tokens and --draft-min-probability require --draft-model", .{});
+    }
+};
+
+/// A conversation in the terminal.
+pub const Chat = struct {
+    generate: Generate = .{ .chat = true },
+
+    const options = Generate.answer_options ++ [_]Option{
+        .{ .long = "--system", .field = "system" },
+        .{ .long = "--session", .field = "session" },
+    };
+
+    fn check(c: Chat, diag: *Diagnostic) error{Usage}!void {
+        return c.generate.checkAnswer(diag);
+    }
+};
+
+pub const Serve = struct {
+    generate: Generate = .{ .chat = true },
+    host: []const u8 = "127.0.0.1",
+    port: u32 = 8080,
+    /// Conversations that stay in memory.
+    slots: u32 = 1,
+
+    const options = Generate.answer_options ++ [_]Option{
+        .{ .long = "--host", .field = "host" },
+        .{ .long = "--port", .field = "port", .min = 0, .max = 65535 },
+        .{ .long = "--slots", .field = "slots", .max = 64 },
+    };
+
+    fn check(s: Serve, diag: *Diagnostic) error{Usage}!void {
+        return s.generate.checkAnswer(diag);
+    }
+};
+
+/// How well a model predicts a text.
+pub const Score = struct {
+    model: []const u8 = "",
+    threads: ?u32 = null,
+    threads_batch: ?u32 = null,
+    scalar: bool = false,
+    backend: Backend = .cpu,
+    mlx_precision: ?MlxPrecision = null,
+    cache_type: ?CacheFormat = null,
+    file: ?[]const u8 = null,
+
+    const options = common_options ++ [_]Option{
+        .{ .short = "-f", .long = "--file", .field = "file" },
+    };
+
+    fn check(s: Score, diag: *Diagnostic) error{Usage}!void {
+        if (s.file == null) return diag.fail(error.Usage, "--file is required", .{});
+        if (s.backend == .mlx) return diag.fail(error.Usage, "score does not work with --backend mlx", .{});
     }
 };
 
@@ -110,12 +197,16 @@ pub const Bench = struct {
     scalar: bool = false,
     backend: Backend = .cpu,
     mlx_precision: ?MlxPrecision = null,
+    cache_type: ?CacheFormat = null,
     prompt_tokens: u32 = 512,
     gen_tokens: u32 = 128,
     repetitions: u32 = 5,
+    /// The tokens that are taken to be in the context before each test.
+    depth: u32 = 0,
     json: bool = false,
 
     const options = common_options ++ [_]Option{
+        .{ .long = "--depth", .field = "depth", .min = 0 },
         .{ .long = "--prompt-tokens", .field = "prompt_tokens", .min = 0 },
         .{ .long = "--gen-tokens", .field = "gen_tokens", .min = 0 },
         .{ .short = "-r", .long = "--repetitions", .field = "repetitions", .max = 10_000 },
@@ -135,6 +226,7 @@ pub const Verify = struct {
     scalar: bool = false,
     backend: Backend = .cpu,
     mlx_precision: ?MlxPrecision = null,
+    cache_type: ?CacheFormat = null,
     reference: ?[]const u8 = null,
     /// Comma-separated prompt ids.
     only: ?[]const u8 = null,
@@ -162,6 +254,12 @@ pub fn parse(args: []const []const u8, diag: *Diagnostic) error{Usage}!Command {
     if (std.mem.eql(u8, command, "--version")) return .version;
     if (std.mem.eql(u8, command, "generate"))
         return .{ .generate = try parseOptions(Generate, rest, diag) };
+    if (std.mem.eql(u8, command, "chat"))
+        return .{ .chat = try parseOptions(Chat, rest, diag) };
+    if (std.mem.eql(u8, command, "serve"))
+        return .{ .serve = try parseOptions(Serve, rest, diag) };
+    if (std.mem.eql(u8, command, "score"))
+        return .{ .score = try parseOptions(Score, rest, diag) };
     if (std.mem.eql(u8, command, "bench"))
         return .{ .bench = try parseOptions(Bench, rest, diag) };
     if (std.mem.eql(u8, command, "verify"))
@@ -184,17 +282,21 @@ fn parseOptions(comptime T: type, args: []const []const u8, diag: *Diagnostic) e
                     return diag.fail(error.Usage, "{s} is given more than once", .{option.long});
                 seen[index] = true;
 
-                const Field = @FieldType(T, option.field);
+                const own = comptime @hasField(T, option.field);
+                const target = if (own) &@field(result, option.field) else &@field(result.generate, option.field);
+                const Field = @TypeOf(target.*);
                 if (Field == bool) {
-                    @field(result, option.field) = true;
+                    target.* = true;
                 } else {
                     i += 1;
                     if (i == args.len)
                         return diag.fail(error.Usage, "{s} needs a value", .{option.long});
-                    @field(result, option.field) = switch (Field) {
+                    target.* = switch (Field) {
                         []const u8, ?[]const u8 => args[i],
                         u32, ?u32 => try parseNumber(option, args[i], diag),
+                        f32 => try parseFraction(option, args[i], diag),
                         Backend => try parseName(Backend, option, args[i], diag),
+                        ?CacheFormat => try parseName(CacheFormat, option, args[i], diag),
                         ?MlxPrecision => try parseName(MlxPrecision, option, args[i], diag),
                         else => comptime unreachable,
                     };
@@ -205,8 +307,9 @@ fn parseOptions(comptime T: type, args: []const []const u8, diag: *Diagnostic) e
         return diag.fail(error.Usage, "unknown option {f}", .{Diagnostic.quoted(arg)});
     }
 
-    if (result.model.len == 0) return diag.fail(error.Usage, "--model is required", .{});
-    try checkBackend(result, diag);
+    const shared = if (@hasField(T, "model")) result else result.generate;
+    if (shared.model.len == 0) return diag.fail(error.Usage, "--model is required", .{});
+    try checkBackend(shared, diag);
     try result.check(diag);
     return result;
 }
@@ -217,6 +320,12 @@ fn parseName(comptime T: type, comptime option: Option, text: []const u8, diag: 
         comptime std.debug.assert(names.len == 2);
         return diag.fail(error.Usage, "{s} must be {s} or {s}, not {f}", .{ option.long, names[0], names[1], Diagnostic.quoted(text) });
     };
+}
+
+fn parseFraction(comptime option: Option, text: []const u8, diag: *Diagnostic) error{Usage}!f32 {
+    const value = std.fmt.parseFloat(f32, text) catch std.math.nan(f32);
+    if (value >= 0 and value <= option.max) return value;
+    return diag.fail(error.Usage, "{s} must be a number from 0 to {d}, not {f}", .{ option.long, option.max, Diagnostic.quoted(text) });
 }
 
 fn parseNumber(comptime option: Option, text: []const u8, diag: *Diagnostic) error{Usage}!u32 {
@@ -253,6 +362,19 @@ test "all options of generate" {
     }, g);
 }
 
+test "options of chat, serve and score" {
+    var diag: Diagnostic = .{};
+    const c = (try parse(&.{ "chat", "-m", "x", "--temperature", "0.7", "--top-p", "1", "--session", "f" }, &diag)).chat;
+    try std.testing.expectEqualDeep(Generate{ .model = "x", .chat = true, .temperature = 0.7, .top_p = 1, .session = "f" }, c.generate);
+    const s = (try parse(&.{ "serve", "-m", "x", "--port", "0", "--slots", "3", "-c", "99" }, &diag)).serve;
+    try std.testing.expectEqualDeep(Serve{ .generate = .{ .model = "x", .chat = true, .context = 99 }, .port = 0, .slots = 3 }, s);
+    try expectUsageError("--model is required", &.{"serve"});
+    try expectUsageError("--file is required", &.{ "score", "-m", "x" });
+    try expectUsageError("unknown option '-p'", &.{ "chat", "-m", "x", "-p", "a" });
+    for ([_][]const u8{ "-1", "11", "nan", "inf", "", "x" }) |bad|
+        try std.testing.expectError(error.Usage, parse(&.{ "chat", "-m", "x", "--temperature", bad }, &diag));
+}
+
 test "defaults of bench, and zero to skip a test" {
     var diag: Diagnostic = .{};
     const b = (try parse(&.{ "bench", "--model", "x", "--gen-tokens", "0" }, &diag)).bench;
@@ -270,7 +392,7 @@ test "help, version and values that look like options" {
 
 test "wrong use is explained" {
     try expectUsageError("a command is required", &.{});
-    try expectUsageError("unknown command 'chat'", &.{"chat"});
+    try expectUsageError("unknown command 'talk'", &.{"talk"});
     try expectUsageError("unknown option '-x'", &.{ "bench", "-x" });
     // Missing
     try expectUsageError("--model is required", &.{"bench"});
@@ -307,7 +429,7 @@ test "wrong use is explained" {
         &.{ "bench", "-m", "x", "--mlx-precision", "f32" },
     );
     try expectUsageError(
-        "--scalar, --threads and --threads-batch have no effect with --backend mlx",
+        "--scalar, --threads, --threads-batch and --cache-type have no effect with --backend mlx",
         &.{ "bench", "-m", "x", "--backend", "mlx", "-t", "4" },
     );
     try expectUsageError("--backend must be cpu or mlx, not 'gpu'", &.{ "bench", "-m", "x", "--backend", "gpu" });

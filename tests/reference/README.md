@@ -2,6 +2,7 @@
 
 What llama.cpp calculates, for `zlama verify`. The format and the rules are in the
 [contract](../../specs/001-qwen3-cpu-inference/contracts/reference-data.md). The files are generated, never edited.
+They are large, so git ignores them: only the prompts are committed.
 
 ## How to generate a file
 
@@ -32,3 +33,9 @@ activations are not rounded to 8 bits, the runs differ much less, and so the lim
 `en-contractions-01` differs most. The model repeats itself there, and small differences grow: up to 13.9 for a single
 score between two runs of llama.cpp, and 13.0 between zlama and the base run. Checked alone with `--only`, this prompt
 exceeds the score limit, which applies to all prompts together.
+
+## The compact cache
+
+`ministral3-3b-q4_k_m-cache-q8_0.jsonl` is for `verify --cache-type q8_0`. llama.cpp can use this cache only with the
+combined attention operation, so the base run and its variants (`DUMP_PLAIN=1`, `DUMP_BATCH=1`) all have
+`DUMP_FLASH=1 DUMP_CACHE=q8_0`. It has 9 prompts with 64 tokens each.

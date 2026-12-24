@@ -190,6 +190,13 @@ pub const Tokenizer = struct {
         };
     }
 
+    /// The length in bytes of the longest token.
+    pub fn longest(t: *const Tokenizer) usize {
+        var most: usize = 0;
+        for (t.texts) |text| most = @max(most, text.len);
+        return most;
+    }
+
     /// Finds a control token by its text.
     pub fn control(t: *const Tokenizer, text: []const u8) ?Token {
         for (t.special) |token| {

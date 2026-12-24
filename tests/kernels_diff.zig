@@ -229,6 +229,53 @@ test "attention over the cache" {
     };
 }
 
+test "attention over a Q8_0 cache" {
+    const formats = zlama.formats;
+    for ([_]usize{ 32, 64, 128, 288 }) |size| for ([_]usize{ 1, 3, 17 }) |groups| for ([_]usize{ 1, 5, 12 }) |count| {
+        const blocks = size / 32;
+        const positions = groups * 8;
+        const keys = try gpa.alloc(pack.Q8_0x8, groups * blocks);
+        defer gpa.free(keys);
+        const values = try gpa.alloc(formats.Q8_0, positions * blocks);
+        defer gpa.free(values);
+        random.bytes(std.mem.sliceAsBytes(keys));
+        random.bytes(std.mem.sliceAsBytes(values));
+        // Quantising never gives -128, which is stored as 0.
+        for (keys) |*b| {
+            for (&b.q) |*step| for (step) |*q| {
+                q.* = @max(q.*, 1);
+            };
+            for (&b.d) |*d| d.* = @floatCast(random.float(f32) / 64);
+        }
+        for (values) |*b| b.d = @floatCast(random.float(f32) / 64);
+        const queries = try gpa.alloc(Q80, count * blocks);
+        defer gpa.free(queries);
+        try randomActivations(Q80, queries, false);
+
+        const Rows = zlama.kernels.Rows;
+        const n = @max(size, positions) + 3;
+        const x = try gpa.alloc(f32, 5 * count * n);
+        defer gpa.free(x);
+        @memset(x, 7);
+        var rows: [5]Rows = undefined;
+        for (&rows, 0..) |*r, i| r.* = .{ .data = x[i * count * n ..].ptr, .stride = n, .count = count };
+        // Integer sums are exact, so these are equal.
+        scalar.dotKeysQ80(keys, queries, 0.5, rows[0]);
+        best.dotKeysQ80(keys, queries, 0.5, rows[1]);
+        try std.testing.expectEqualSlices(f32, x[0 .. count * n], x[count * n ..][0 .. count * n]);
+
+        scalar.mixValuesQ80(values, size, rows[0], rows[2]);
+        best.mixValuesQ80(values, size, rows[0], rows[3]);
+        const largest = std.mem.max(f32, x[0 .. count * n]);
+        for (0..count) |r| {
+            best.mixValuesQ80(values, size, rows[0].part(r, 1), rows[4].part(r, 1));
+            try expectClose(rows[2].row(r, n), rows[3].row(r, n), 2 * largest * @as(f32, @floatFromInt(positions)) + 7, 1e-6);
+            // Tokens must get the same results alone as in a batch.
+            try std.testing.expectEqualSlices(f32, rows[4].row(r, n), rows[3].row(r, n));
+        }
+    };
+}
+
 test "extreme inputs of softmax and the gate" {
     var expected = [_]f32{ 0, -1000, -87, -103, -90, 0, -1, -50, 0 };
     var actual = expected;

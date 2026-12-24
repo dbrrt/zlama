@@ -2,6 +2,7 @@
 //!
 //! The large model checks several proposed tokens in one pass over its weights, which costs little
 //! more than a pass for one token. Only tokens that the large model would have chosen itself are kept,
+//! also when it draws them at random, because the draw depends only on the scores, the seed and the place,
 //! and on the CPU its scores do not depend on how tokens are divided into batches. So the output is the
 //! same as without any proposals.
 //!
@@ -11,6 +12,7 @@
 const std = @import("std");
 const Diagnostic = @import("Diagnostic.zig");
 const Model = @import("model.zig").Model;
+const Sampler = @import("sampling.zig").Sampler;
 const session = @import("session.zig");
 const Session = session.Session;
 const Token = @import("tokenizer.zig").Token;
@@ -25,11 +27,20 @@ pub fn GeneratorFor(comptime S: type) type {
     return struct {
         target: *S,
         draft: ?Draft,
+        /// Null always takes the best token.
+        sampler: ?*Sampler = null,
         /// The largest number of tokens to propose from a repeat in the text. 0 turns this off.
         lookup: u32,
+        /// After a full set of proposals from a repeat was right, twice as many can be proposed next, up to
+        /// this number. Copied text goes on for long, and more tokens in a pass cost little. The first wrong
+        /// proposal ends this.
+        longest_lookup: u32,
+        current_lookup: u32,
         /// All tokens so far. The last one has not been processed by the target.
         history: []Token,
         len: usize = 0,
+        /// The tokens of the last prompt that were already in the cache.
+        reused: usize = 0,
         proposed: usize = 0,
         accepted: usize = 0,
         /// The same for tokens from repeats, which are not counted above.
@@ -50,17 +61,40 @@ pub fn GeneratorFor(comptime S: type) type {
             if (draft) |d| std.debug.assert(d.proposals <= max_proposals and
                 d.proposals < target.score_rows and d.session.context >= target.context);
             std.debug.assert(lookup <= max_proposals and lookup < target.score_rows);
-            return .{ .target = target, .draft = draft, .lookup = lookup, .history = history };
+            return .{ .target = target, .draft = draft, .lookup = lookup, .longest_lookup = lookup, .current_lookup = lookup, .history = history };
         }
 
-        /// Processes the prompt and returns the first new token.
+        /// Processes the prompt and returns the first new token. Tokens at the beginning that are the same as
+        /// in the text so far are not processed again. This can be called again after an interrupt.
         pub fn start(g: *Self, prompt: []const Token) !Token {
-            std.debug.assert(g.len == 0);
-            @memcpy(g.history[0..prompt.len], prompt);
+            std.debug.assert(prompt.len > 0 and prompt.len <= g.target.context);
+            // At least the last token is processed, because its scores are needed.
+            g.reused = @min(g.commonWith(prompt), prompt.len - 1);
+            g.target.position = @intCast(g.reused);
+            if (g.draft) |d| d.session.position = @min(d.session.position, g.target.position);
+            @memcpy(g.history[g.reused..prompt.len], prompt[g.reused..]);
             g.len = prompt.len;
-            if (g.draft) |d| _ = try d.session.process(prompt);
-            g.append(session.greedy(try g.target.process(prompt)));
+            g.current_lookup = g.lookup;
+            if (g.draft) |d| _ = try d.session.process(prompt[d.session.position..]);
+            g.append(g.choose(try g.target.process(prompt[g.reused..]), g.len));
             return g.history[g.len - 1];
+        }
+
+        /// Continues a text whose first tokens are already in `history` and in the cache of the target.
+        pub fn restore(g: *Self, tokens: usize) void {
+            std.debug.assert(g.len == 0 and g.target.position <= tokens);
+            g.len = tokens;
+        }
+
+        /// The number of tokens at the beginning of `prompt` that are in the cache.
+        pub fn commonWith(g: *const Self, prompt: []const Token) usize {
+            const cached = g.history[0..g.target.position];
+            return std.mem.indexOfDiff(Token, cached, prompt) orelse prompt.len;
+        }
+
+        /// The token for place `index` of the text.
+        fn choose(g: *Self, scores: []const f32, index: usize) Token {
+            return if (g.sampler) |sampler| sampler.choose(scores, index) else session.greedy(scores);
         }
 
         /// Whether the context has no room for the last token, so `next` must not be called.
@@ -84,7 +118,7 @@ pub fn GeneratorFor(comptime S: type) type {
 
             var kept: usize = 0;
             const last = while (true) : (kept += 1) {
-                const own = session.greedy(scores[kept * vocabulary ..][0..vocabulary]);
+                const own = g.choose(scores[kept * vocabulary ..][0..vocabulary], begin + kept);
                 if (kept == count or own != g.history[begin + kept]) break own;
             };
             g.len = begin + kept;
@@ -92,6 +126,11 @@ pub fn GeneratorFor(comptime S: type) type {
             if (repeats > 0) {
                 g.repeats_proposed += count;
                 g.repeats_accepted += kept;
+                if (kept < count) {
+                    g.current_lookup = g.lookup;
+                } else if (count == g.current_lookup) {
+                    g.current_lookup = @min(g.longest_lookup, 2 * g.current_lookup);
+                }
             } else {
                 g.proposed += count;
                 g.accepted += kept;
@@ -114,7 +153,7 @@ pub fn GeneratorFor(comptime S: type) type {
 
         /// Like `propose`, with the tokens that followed the same text earlier.
         fn proposeRepeat(g: *Self) usize {
-            const repeat = findRepeat(g.history[0..g.len], g.lookup) orelse return 0;
+            const repeat = findRepeat(g.history[0..g.len], g.current_lookup) orelse return 0;
             // The longer the repeat, the more likely it is to go on.
             const count = @min(repeat.length, g.room());
             // One at a time, because the proposals can overlap the text that they are copied from.

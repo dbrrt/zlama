@@ -7,6 +7,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const pack = @import("../pack.zig");
+const formats = @import("formats.zig");
 const scalar = @import("scalar.zig");
 const Q8K = scalar.Q8K;
 const Q80 = scalar.Q80;
@@ -446,6 +447,39 @@ pub fn mixValues(values: []const f16, size: usize, weights: Rows, out: Rows) voi
         }
     };
     shareCached(values, size, weights.count, Work{ .size = size, .weights = weights, .out = out }, Work.part);
+}
+
+pub fn dotKeysQ80(groups: []const pack.Q8_0x8, queries: []const Q80, scale: f32, out: Rows) void {
+    const blocks = queries.len / out.count;
+    for (0..groups.len / blocks) |g| {
+        @prefetch(@as([*]const u8, @ptrCast(groups.ptr + (g + 4) * blocks)), .{});
+        tiled(kernelQ80, groups[g * blocks ..][0..blocks], queries.ptr, out.count, out.data + g * 8, out.stride);
+        for (0..out.count) |r| {
+            const results = out.data[r * out.stride + g * 8 ..][0..8];
+            results.* = @as(F, results.*) * @as(F, @splat(scale));
+        }
+    }
+}
+
+pub fn mixValuesQ80(values: []const formats.Q8_0, size: usize, weights: Rows, out: Rows) void {
+    const blocks = size / 32;
+    const positions = values.len / blocks;
+    // The values become numbers once for all rows.
+    var floats: [shared_rows * shared_size]f32 align(32) = undefined;
+    if (size > floats.len) return scalar.mixValuesQ80(values, size, weights, out);
+    const at_once = floats.len / size;
+    var first: usize = 0;
+    while (first < positions) : (first += at_once) {
+        const count = @min(at_once, positions - first);
+        for (values[first * blocks ..][0 .. count * blocks], 0..) |*block, b| {
+            const d: F = @splat(@as(f32, block.d));
+            inline for (0..4) |i| {
+                const q: I = @as(@Vector(8, i8), block.q[i * 8 ..][0..8].*);
+                floats[b * 32 + i * 8 ..][0..8].* = d * @as(F, @floatFromInt(q));
+            }
+        }
+        for (0..weights.count) |r| mixRows(f32, &floats, size, weights.row(r, first + count)[first..], out.row(r, size));
+    }
 }
 
 fn mixRows(comptime T: type, values: [*]const T, size: usize, weights: []const f32, out: []f32) void {
