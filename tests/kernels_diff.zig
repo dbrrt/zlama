@@ -31,8 +31,17 @@ fn fill(x: []f32, scale: f32) void {
 fn randomActivations(comptime X: type, rows: []X, extreme: bool) !void {
     const x = try gpa.alloc(f32, rows.len * (if (X == Q80) 32 else 256));
     defer gpa.free(x);
-    // Equal magnitudes give the largest possible integers.
-    for (x) |*v| v.* = if (extreme) (if (random.boolean()) 1 else -1) else random.floatNorm(f32);
+    // Equal magnitudes give the largest possible integers, and equal signs the largest sums. The first value of a
+    // block becomes -127, so the others become 127 if their sign differs from it.
+    const len = x.len / rows.len;
+    for (0..rows.len) |b| {
+        const signs = random.enumValue(enum { random, equal, first_differs });
+        for (x[b * len ..][0..len], 0..) |*v, i| v.* = if (!extreme) random.floatNorm(f32) else switch (signs) {
+            .random => if (random.boolean()) 1 else -1,
+            .equal => 1,
+            .first_differs => if (i == 0) 1 else -1,
+        };
+    }
     if (X == Q80) scalar.quantizeQ80(x, rows) else scalar.quantizeQ8K(x, rows);
 }
 

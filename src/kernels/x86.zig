@@ -138,24 +138,30 @@ inline fn kernelWithMinimums(comptime n: usize, comptime P: type, blocks: []cons
 
         var sums: [n]I = @splat(@splat(0));
         inline for (0..8) |g| {
-            var group: [n]I = @splat(@splat(0));
-            inline for (0..4) |pair| {
-                const bytes: B = if (P == pack.Q5Kx8) w.low[g][pair] else w.q[g][pair];
-                var first = bytes & low;
-                var second = bytes >> @splat(4);
-                if (P == pack.Q5Kx8) {
-                    const high: B = w.high[g];
-                    first |= topBits(high, 2 * pair);
-                    second |= topBits(high, 2 * pair + 1);
-                }
-                const at = g * 32 + pair * 8;
-                inline for (0..n) |i| {
-                    group[i] = dot4(group[i], first, repeat4(a[i].q[at..][0..4]));
-                    group[i] = dot4(group[i], second, repeat4(a[i].q[at + 4 ..][0..4]));
-                }
-            }
             const scales: I = @as(@Vector(8, u8), w.scales[g]);
-            inline for (0..n) |i| sums[i] +%= group[i] *% scales;
+            // The sum of 16 columns of Q4_K is at most 16 * 15 * 127, which fits in 16 bits. One instruction
+            // can then multiply it by the scale and add it. The larger values of Q5_K need 32 bits.
+            const parts = if (P == pack.Q4Kx8) 2 else 1;
+            inline for (0..parts) |part| {
+                var group: [n]I = @splat(@splat(0));
+                inline for (part * 4 / parts..(part + 1) * 4 / parts) |pair| {
+                    const bytes: B = if (P == pack.Q5Kx8) w.low[g][pair] else w.q[g][pair];
+                    var first = bytes & low;
+                    var second = bytes >> @splat(4);
+                    if (P == pack.Q5Kx8) {
+                        const high: B = w.high[g];
+                        first |= topBits(high, 2 * pair);
+                        second |= topBits(high, 2 * pair + 1);
+                    }
+                    const at = g * 32 + pair * 8;
+                    inline for (0..n) |i| {
+                        group[i] = dot4(group[i], first, repeat4(a[i].q[at..][0..4]));
+                        group[i] = dot4(group[i], second, repeat4(a[i].q[at + 4 ..][0..4]));
+                    }
+                }
+                // The upper half of each scale is 0, so only the lower 16 bits of a sum count.
+                inline for (0..n) |i| sums[i] = if (P == pack.Q4Kx8) dot2(sums[i], group[i], scales) else sums[i] +% group[i] *% scales;
+            }
         }
         addBlock(n, w, a, &sums, &totals);
     }
