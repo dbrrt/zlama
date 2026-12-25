@@ -1,0 +1,285 @@
+---
+import '@fontsource-variable/bricolage-grotesque';
+import '@fontsource-variable/instrument-sans';
+import '@fontsource-variable/jetbrains-mono';
+import '../styles/site.css';
+import { docs, home, repo } from '../links';
+
+const title = 'zlama: Qwen3 and Ministral 3 on your own machine';
+const description =
+  'zlama is an open-source program that runs Qwen3 and Ministral 3 models from GGUF files, on a Linux processor or the GPU of a Mac. Written in Zig.';
+
+// The numbers of docs/benchmarks.mdx. Change both together.
+const machines = [
+  {
+    id: 'linux', label: 'Linux laptop',
+    note: 'Intel Core Ultra 7 165H, on the processor. zlama f90c52f, llama.cpp v1.2.0, 2026-12-22.',
+    tests: [
+      { name: 'Ministral 3 3B, reading', zlama: [185.61, 11.23], llama: [132.55, 1.7] },
+      { name: 'Qwen3 4B, reading', zlama: [128.97, 17.12], llama: [103.03, 1.72] },
+      { name: 'Ministral 3 3B, writing', zlama: [24.66, 0.91], llama: [19.25, 0.68] },
+      { name: 'Qwen3 4B, writing', zlama: [20.45, 0.66], llama: [13.38, 0.83] },
+    ],
+  },
+  {
+    id: 'mac', label: 'Mac mini',
+    note: 'M4 Pro, on the GPU. zlama eadf37a, llama.cpp v1.2.0, 2026-12-25. The two are about level here.',
+    tests: [
+      { name: 'Ministral 3 3B, reading', zlama: [804.59, 37.73], llama: [791.92, 23.3] },
+      { name: 'Qwen3 4B, reading', zlama: [621.68, 15.38], llama: [608.01, 6.4] },
+      { name: 'Ministral 3 3B, writing', zlama: [90.16, 0.69], llama: [88.51, 1.65] },
+      { name: 'Qwen3 4B, writing', zlama: [74.3, 1.46], llama: [73.12, 3.01] },
+    ],
+  },
+];
+// Reading is several times faster than writing, so each pair of tests has its own scale.
+const groups = machines.map((m) => ({
+  ...m,
+  charts: [
+    { title: 'Reading a prompt of 512 tokens', tests: m.tests.slice(0, 2) },
+    { title: 'Writing 128 tokens', tests: m.tests.slice(2) },
+  ].map((c) => ({ ...c, max: Math.max(...c.tests.flatMap((t) => [t.zlama[0]!, t.llama[0]!])) })),
+}));
+const series = [['zlama', 'zlama'], ['llama', 'llama.cpp']] as const;
+const short = (n: number) => (n + 1e-9).toFixed(n < 100 ? 1 : 0);
+
+// A real run: Ministral 3 3B on the Linux laptop, 2026-12-25. `changed` marks the renamed lines.
+const code: [string, boolean][] = [
+  ['def average(values):', false],
+  ['    sum = 0', true],
+  ['    for value in values:', false],
+  ['        sum += value', true],
+  ['    if len(values) == 0:', false],
+  ['        return 0', false],
+  ['    return sum / len(values)', true],
+];
+
+const ways = [
+  {
+    title: 'Talk to it', page: docs('chat'), link: 'Chat guide',
+    text: 'A conversation in the terminal. Save it to a file, and continue it tomorrow.',
+    command: 'zlama chat -m model.gguf --session talk.zlama',
+  },
+  {
+    title: 'Connect an app', page: docs('server'), link: 'Server guide',
+    text: 'A local server with the OpenAI chat API, for apps that let you set the address.',
+    command: 'zlama serve -m model.gguf',
+  },
+  {
+    title: 'Put it in a script', page: docs('quickstart', 'use-it-in-a-script'), link: 'Script example',
+    text: 'The answer goes to standard output, and everything else to standard error.',
+    command: 'git diff | zlama generate -m model.gguf --chat --system "Review this diff." -f -',
+  },
+];
+
+const install = {
+  linux: ['git clone https://github.com/dbrrt/zlama.git && cd zlama', 'zig build -Doptimize=ReleaseFast'],
+  mac: ['brew install mlx-c', 'git clone https://github.com/dbrrt/zlama.git && cd zlama', 'zig build -Doptimize=ReleaseFast -Dmlx=/opt/homebrew'],
+};
+const base = 'https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512-GGUF/resolve/main/';
+const file = 'Ministral-3-3B-Instruct-2512-Q4_K_M.gguf';
+const run = (flag = '') => [`curl -LO ${base}${file}`, `./zig-out/bin/zlama chat -m ${file}${flag}`];
+const starts = [
+  { id: 'linux', label: 'Linux', commands: [...install.linux, ...run()] },
+  { id: 'mac', label: 'macOS', commands: [...install.mac, ...run(' --backend mlx')] },
+];
+
+// The woven band: one repeat of a stepped diamond, 16 by 9 cells.
+const weave = [
+  '1111111111111111',
+  '2222222332222222',
+  '2222223333222222',
+  '3222233443322223',
+  '3322334444332233',
+  '3222233443322223',
+  '2222223333222222',
+  '2222222332222222',
+  '1111111111111111',
+];
+const cells = weave.flatMap((row, y) => [...row].map((c, x) => ({ x, y, c }))).filter(({ c }) => c !== '2');
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:type" content="website" />
+    <meta name="color-scheme" content="light dark" />
+    {Astro.site && <link rel="canonical" href={new URL(Astro.url.pathname, Astro.site)} />}
+    <link rel="icon" href={`${home}logo.svg`} type="image/svg+xml" />
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="wrap nav">
+      <a class="brand" href={home}><img src={`${home}logo.svg`} alt="" width="34" height="34" />zlama</a>
+      <nav aria-label="Main">
+        <a class="wide" href="#speed">Speed</a>
+        <a class="wide" href="#models">Models</a>
+        <a href={docs()}>Docs</a>
+        <a href={repo}>GitHub</a>
+      </nav>
+    </header>
+
+    <main id="main">
+      <section class="wrap hero">
+        <div>
+          <h1>Run Qwen3 and Ministral&nbsp;3 on your own machine</h1>
+          <p class="lead">zlama is one small program that reads a GGUF file and writes text. It uses the processor on Linux and the GPU on a Mac.</p>
+          <p class="actions"><a class="button" href="#start">Build it</a><a class="button line" href={docs('quickstart')}>Read the quickstart</a></p>
+        </div>
+        <figure class="term">
+          <pre tabindex="0"><b>$ zlama generate -m Ministral-3-3B…gguf --chat \
+    -p "Why is the sky blue? Answer in two sentences."</b>
+
+The sky appears blue because sunlight scatters in
+all directions, with shorter blue wavelengths
+(around 450 nm) being scattered more than other
+colors due to Rayleigh scattering. […]
+
+<i>stopped: end
+prompt: 14 tokens in 0.13 s (111.51 tokens/s)
+generated: 66 tokens in 3.27 s (19.86 tokens/s)</i></pre>
+          <figcaption>Ministral 3 3B on a laptop, without a graphics card. The answer is shortened.</figcaption>
+        </figure>
+      </section>
+
+      <svg class="weave" aria-hidden="true" width="100%" height="72">
+        <defs>
+          <pattern id="weave" width="128" height="72" patternUnits="userSpaceOnUse" shape-rendering="crispEdges">
+            {cells.map(({ x, y, c }) => <rect class={`w${c}`} x={x * 8} y={y * 8} width="8" height="8" />)}
+          </pattern>
+        </defs>
+        <rect width="100%" height="72" class="w2" /><rect width="100%" height="72" fill="url(#weave)" />
+      </svg>
+
+      <section class="wrap split" id="repeats">
+        <div>
+          <h2>Edits come back faster</h2>
+          <p class="lead">Ask for a change to a file, and most of the answer is text you already sent. zlama notices, proposes the next tokens from it, and checks several at once.</p>
+          <p>On the processor the text stays exactly the same. It is on by default.</p>
+          <p><a href={docs('speed')}>How to make it faster</a></p>
+        </div>
+        <figure class="edit">
+          <pre tabindex="0">{code.map(([line, changed]) => <span class={changed ? 'new' : ''}>{line}{'\n'}</span>)}</pre>
+          <dl class="pair">
+            <div><dt>Without</dt><dd>23.0</dd></div>
+            <div class="on"><dt>With repeats</dt><dd>43.8</dd></div>
+          </dl>
+          <figcaption>Tokens per second while renaming <code>total</code> to <code>sum</code> in a 16-line file. One run each, Ministral 3 3B on an Intel Core Ultra 7 165H.</figcaption>
+        </figure>
+      </section>
+
+      <section class="tint" id="speed">
+        <div class="wrap">
+          <h2>Speed next to llama.cpp</h2>
+          <p class="lead">Tokens per second with Q4_K_M files. Longer bars are better.</p>
+          {machines.map((m, i) => <input type="radio" name="machine" id={`m-${m.id}`} class="sr" checked={i === 0} />)}
+          <div class="chart-head">
+            <div class="switch">{machines.map((m) => <label for={`m-${m.id}`}>{m.label}</label>)}</div>
+            <ul class="legend">{series.map(([id, name]) => <li><span class={`key ${id}`}></span>{name}</li>)}</ul>
+          </div>
+          {groups.map((m) => (
+            <div class={`machine ${m.id}`}>
+              <div class="charts">
+                {m.charts.map((c) => (
+                  <div>
+                    <h3>{c.title}</h3>
+                    {c.tests.map((t) => (
+                      <div class="test">
+                        <p>{t.name.split(',')[0]}</p>
+                        {series.map(([id, name]) => {
+                          const [mean, spread] = t[id] as [number, number];
+                          return (
+                            <div class="row" tabindex="0" aria-label={`${name}: ${mean} tokens per second, plus or minus ${spread}`}>
+                              <span class={`bar ${id}`} style={`width:${(mean / c.max) * 100}%`}></span>
+                              <span class="value">{short(mean)}</span>
+                              <span class="tip" aria-hidden="true"><b>{name}</b> {mean} ± {spread}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </div>
+              <p class="note">{m.note}</p>
+            </div>
+          ))}
+          <p class="note">Other programs were running, so read this as a guide and not as a ranking. <a href={docs('benchmarks')}>All numbers, and how to repeat them</a></p>
+        </div>
+      </section>
+
+      <section class="wrap" id="ways">
+        <h2>Three ways to use it</h2>
+        <div class="ways">
+          {ways.map((w) => (
+            <article>
+              <h3>{w.title}</h3>
+              <p>{w.text}</p>
+              <div class="cmd"><code>{w.command}</code><button type="button" data-copy={w.command}>Copy</button></div>
+              <a href={w.page}>{w.link}</a>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <section class="wrap split" id="models">
+        <div>
+          <h2>Two families, checked token by token</h2>
+          <p class="lead">Each model here was compared with llama.cpp, one token at a time. Other sizes should load, but nobody has compared them yet.</p>
+          <p>There are no images, no tool calls and no other families. zlama names what it does not support and stops.</p>
+          <p><a href={docs('models')}>Models and formats</a></p>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead><tr><th scope="col">Model</th><th scope="col">Format</th><th scope="col">Against llama.cpp</th></tr></thead>
+            <tbody>
+              <tr><td>Qwen3 4B</td><td>Q4_K_M</td><td>Passes</td></tr>
+              <tr><td>Ministral 3 3B</td><td>Q4_K_M</td><td>Passes</td></tr>
+              <tr><td>Ministral 3 3B</td><td>Q5_K_M</td><td>Passes</td></tr>
+              <tr><td>Ministral 3 3B</td><td>Q8_0</td><td>One mismatch</td></tr>
+              <tr><td>Ministral 3 14B</td><td>Q4_K_M</td><td>Passes, fewer prompts</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="tint" id="start">
+        <div class="wrap">
+          <h2>Build it and ask something</h2>
+          <p class="lead">You need <a href="https://ziglang.org/download/">Zig 0.16.0</a>, and about 3 GB of free memory for this 2.1 GB model. Linux needs an x86-64 processor, best with AVX2. A Mac needs Apple Silicon.</p>
+          {starts.map((s, i) => <input type="radio" name="start" id={`s-${s.id}`} class="sr" checked={i === 0} />)}
+          <div class="switch">{starts.map((s) => <label for={`s-${s.id}`}>{s.label}</label>)}</div>
+          {starts.map((s) => (
+            <ol class={`commands ${s.id}`}>
+              {s.commands.map((c) => <li class="cmd"><code>{c}</code><button type="button" data-copy={c}>Copy</button></li>)}
+            </ol>
+          ))}
+        </div>
+      </section>
+    </main>
+
+    <footer class="wrap">
+      <p>zlama is open source under the <a href={`${repo}/blob/main/LICENSE`}>Apache-2.0 license</a>.</p>
+      <nav aria-label="Footer"><a href={docs('install')}>Install</a><a href={docs('cli')}>Command line</a><a href={docs('server')}>Server</a><a href={`${repo}/issues`}>Issues</a></nav>
+    </footer>
+
+    <script>
+      for (const button of document.querySelectorAll<HTMLButtonElement>('button[data-copy]')) {
+        button.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(button.dataset.copy!);
+            button.textContent = 'Copied';
+          } catch {
+            button.textContent = 'Failed';
+          }
+          setTimeout(() => (button.textContent = 'Copy'), 1500);
+        });
+      }
+    </script>
+  </body>
+</html>

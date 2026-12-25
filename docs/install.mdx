@@ -1,0 +1,56 @@
+---
+title: Install
+description: Build zlama from source on Linux or a Mac.
+icon: download
+---
+
+There are no ready-made programs to download yet, so you build zlama yourself. You need [Zig 0.16.0](https://ziglang.org/download/).
+
+| System | Runs on | Also needed |
+| --- | --- | --- |
+| Linux, x86-64 | The processor. It should have AVX2 | Nothing |
+| macOS, Apple Silicon | The GPU | [mlx-c](https://github.com/ml-explore/mlx-c) |
+
+<Tabs>
+  <Tab title="Linux">
+    ```bash
+    git clone https://github.com/dbrrt/zlama.git
+    cd zlama
+    zig build -Doptimize=ReleaseFast
+    ```
+  </Tab>
+  <Tab title="macOS">
+    ```bash
+    brew install mlx-c
+    git clone https://github.com/dbrrt/zlama.git
+    cd zlama
+    zig build -Doptimize=ReleaseFast -Dmlx=/opt/homebrew
+    ```
+
+    Add `--backend mlx` when you run zlama. [Run on a Mac](/mac) says what is different there.
+  </Tab>
+</Tabs>
+
+The program is `zig-out/bin/zlama`. Check it, and put it on your path:
+
+```bash
+./zig-out/bin/zlama --version
+install -Dm755 zig-out/bin/zlama ~/.local/bin/zlama
+```
+
+On macOS, use `mkdir -p ~/.local/bin && cp zig-out/bin/zlama ~/.local/bin/` for the second step.
+
+<Warning>
+  Keep `-Doptimize=ReleaseFast`. A build without it works, but is far slower.
+</Warning>
+
+## Build options
+
+| Command | What it does |
+| --- | --- |
+| `zig build -Doptimize=ReleaseFast` | Builds `zig-out/bin/zlama` |
+| `zig build -Doptimize=ReleaseFast -Dmlx=<prefix>` | Adds the MLX backend, with the mlx-c installed there |
+| `zig build test` | Runs the tests |
+| `zig build test -Dtest-model=<file>` | Also runs the tests that need Qwen3-4B-Instruct-2507 in Q4_K_M |
+
+The build is made for the processor it runs on. To run it on another machine, name an older target, such as `-Dcpu=x86_64_v3`.

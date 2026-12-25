@@ -1,0 +1,31 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "name": "zlama",
+  "description": "Fast local text generation for Qwen3 and Ministral 3, written in Zig.",
+  "theme": "aspen",
+  "version": 2,
+  "colors": { "primary": "#B4134E", "light": "#F2729C" },
+  "icons": { "library": "lucide" },
+  "logo": { "light": "/logo/light.svg", "dark": "/logo/dark.svg" },
+  "favicon": "/logo.svg",
+  "seo": {
+    "metatags": { "canonical": "https://dbrrt.github.io/zlama/docs" }
+  },
+  "navbar": {
+    "links": [
+      { "label": "Home", "href": "https://dbrrt.github.io/zlama/" },
+      { "type": "github", "href": "https://github.com/dbrrt/zlama" }
+    ]
+  },
+  "footer": {
+    "socials": { "github": "https://github.com/dbrrt/zlama" }
+  },
+  "navigation": {
+    "groups": [
+      { "group": "Getting started", "pages": ["index", "install", "quickstart", "models"] },
+      { "group": "Guides", "pages": ["chat", "server", "speed", "memory", "mac"] },
+      { "group": "Reference", "pages": ["cli", "benchmarks", "verify"] }
+    ]
+  },
+  "contextual": { "options": ["copy", "view", "chatgpt", "claude"] }
+}

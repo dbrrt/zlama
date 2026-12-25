@@ -1,7 +1,7 @@
 # Reference Data
 
 What llama.cpp calculates, for `zlama verify`. The format and the rules are in the
-[contract](../../specs/001-qwen3-cpu-inference/contracts/reference-data.md). The files are generated, never edited.
+[documentation](../../docs/verify.mdx). The files are generated, never edited.
 They are large, so git ignores them: only the prompts are committed.
 
 ## How to generate a file
@@ -18,7 +18,15 @@ tools/reference/finish.py $D/base.jsonl $D/plain.jsonl $D/flash.jsonl $D/one.jso
 
 The last three follow the tokens of the first, but calculate without repacking, with the combined attention
 operation, and one prompt token at a time. Do not change `base.jsonl` while they run. For the files with `metal` in
-their name, see the [MLX quickstart](../../specs/006-mlx-backend/quickstart.md).
+their name, run this on a Mac:
+
+```sh
+export DUMP_GPU=1
+tools/reference/generate.sh "$MODEL" $D/metal.jsonl
+DUMP_FLASH=1 tools/reference/generate.sh "$MODEL" $D/metal-flash.jsonl $D/metal.jsonl
+DUMP_BATCH=64 tools/reference/generate.sh "$MODEL" $D/metal-batch.jsonl $D/metal.jsonl
+tools/reference/finish.py $D/metal.jsonl $D/metal-flash.jsonl $D/metal-batch.jsonl > $D/result.jsonl
+```
 
 ## Where the limits come from
 

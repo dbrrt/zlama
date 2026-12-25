@@ -1,0 +1,44 @@
+---
+title: Models
+description: The model families and file formats zlama reads, and what has been checked.
+icon: box
+---
+
+zlama reads GGUF files with the architecture `qwen3` or `mistral3`. It names anything it does not support and stops:
+
+```text
+error: architecture 'gemma3' is not supported; only 'qwen3' and 'mistral3' are
+```
+
+## Which file to take
+
+Take Q4_K_M unless you have a reason not to. It is the smallest and writes fastest.
+
+| Format | Good for |
+| --- | --- |
+| Q4_K_M | Speed and memory |
+| Q5_K_M | Weights closer to the original, a little slower |
+| Q8_0 | Weights closest to the original. The largest file, and the slowest to write |
+
+## What has been checked
+
+[`zlama verify`](/verify) compares every token with llama.cpp. These are the results on the processor:
+
+| Model | Format | Result |
+| --- | --- | --- |
+| Qwen3 4B Instruct 2507 | Q4_K_M | Passes |
+| Ministral 3 3B | Q4_K_M | Passes, including a prompt of 17,555 tokens |
+| Ministral 3 3B | Q5_K_M | Passes |
+| Ministral 3 3B | Q8_0 | One mismatch, explained by rounding in attention |
+| Ministral 3 14B | Q4_K_M | Passes, with fewer prompts |
+
+The two Q4_K_M files of 3B and 4B also pass on the GPU of a Mac.
+
+Other sizes of the two families should load, but nobody has compared their output yet.
+
+## Not supported
+
+- Images. The text part of a model that also reads images can work.
+- Models with experts (MoE).
+- Embedding and ranking models.
+- Tool calls.

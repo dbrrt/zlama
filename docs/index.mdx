@@ -1,0 +1,37 @@
+---
+title: zlama
+sidebarTitle: Introduction
+description: Fast local text generation for Qwen3 and Ministral 3, written in Zig.
+icon: book-open
+---
+
+zlama runs Qwen3 and Ministral 3 models from GGUF files on your own machine. On Linux it uses the processor and needs no other library. On a Mac with Apple Silicon it uses the GPU, through MLX.
+
+```bash
+zlama generate -m Ministral-3-3B-Instruct-2512-Q4_K_M.gguf --chat -p "Why is the sky blue?"
+```
+
+<Columns cols={2}>
+  <Card title="Install" icon="download" href="/install">
+    Build the program from source with Zig 0.16.0.
+  </Card>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Download a model and ask it a question.
+  </Card>
+  <Card title="Chat in the terminal" icon="message-circle" href="/chat">
+    Hold a conversation, and continue it the next day.
+  </Card>
+  <Card title="Serve chat apps" icon="server" href="/server">
+    A local server with a part of the OpenAI chat API.
+  </Card>
+  <Card title="Make it faster" icon="gauge" href="/speed">
+    Draft models, repeats, threads and the compact cache.
+  </Card>
+  <Card title="Command line" icon="square-terminal" href="/cli">
+    Every command, option and exit code.
+  </Card>
+</Columns>
+
+## What it does not do
+
+zlama reads text and writes text. It does not support images, tool calls, or models from other families. [Models](/models) lists what has been checked.

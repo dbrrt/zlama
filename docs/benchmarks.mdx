@@ -1,0 +1,70 @@
+---
+title: Benchmarks
+description: Speeds next to llama.cpp, how they were measured, and how to repeat them.
+icon: chart-bar
+---
+
+Every number is tokens per second, as mean ± standard deviation. Higher is better. The two programs took turns on the same machine, with 512 tokens to read and 128 to write. The models are in Q4_K_M.
+
+<Warning>
+  Other programs were running during all of these measurements. Read them as a guide and not as a ranking.
+</Warning>
+
+## Linux, on the processor
+
+Intel Core Ultra 7 165H, 64 GB, `balanced` power profile, 2026-12-22. 2 rounds of 3 repetitions. zlama f90c52f, llama.cpp v1.2.0. Each cell is at the fastest number of threads measured: 8 and 14 for zlama, and 6, 8 and 14 for llama.cpp.
+
+| Test | zlama | llama.cpp |
+| --- | ---: | ---: |
+| Ministral 3 3B, prompt | 185.61 ± 11.23 | 132.55 ± 1.70 |
+| Ministral 3 3B, writing | 24.66 ± 0.91 | 19.25 ± 0.68 |
+| Qwen3 4B, prompt | 128.97 ± 17.12 | 103.03 ± 1.72 |
+| Qwen3 4B, writing | 20.45 ± 0.66 | 13.38 ± 0.83 |
+
+Peak memory, with a context of 512 tokens:
+
+| Model | zlama | llama.cpp |
+| --- | ---: | ---: |
+| Ministral 3 3B | 2.35 GiB | 3.55 GiB |
+| Qwen3 4B | 2.67 GiB | 4.16 GiB |
+
+## Mac, on the GPU
+
+Mac mini M4 Pro, 24 GB, 2026-12-25. 3 rounds of 3 repetitions. zlama eadf37a with MLX 0.33.0, llama.cpp v1.2.0 with Metal.
+
+| Test | zlama | llama.cpp |
+| --- | ---: | ---: |
+| Ministral 3 3B, prompt | 804.59 ± 37.73 | 791.92 ± 23.30 |
+| Ministral 3 3B, writing | 90.16 ± 0.69 | 88.51 ± 1.65 |
+| Qwen3 4B, prompt | 621.68 ± 15.38 | 608.01 ± 6.40 |
+| Qwen3 4B, writing | 74.30 ± 1.46 | 73.12 ± 3.01 |
+
+These differences are about as large as the spread, so call it a tie.
+
+## Long contexts
+
+Writing with 8,000 tokens in the context, Ministral 3 3B, 2026-12-24, 3 runs each:
+
+| Cache | Tokens per second |
+| --- | ---: |
+| `f16` | 4.5 to 5.1 |
+| `q8_0` | 6.2 to 7.0 |
+
+The laptop was in the `power-saver` profile and busy, so do not compare these with the tables above.
+
+## Repeat them
+
+Close other programs and connect the charger. The scripts need `jq`, and the Linux one needs GNU `time`. The first command builds the pinned llama.cpp.
+
+<CodeGroup>
+```bash Linux
+tools/reference/build.sh
+tools/compare_bench.sh model.gguf
+```
+```bash macOS
+tools/reference/build.sh
+tools/compare_mlx.sh model.gguf
+```
+</CodeGroup>
+
+Results go to a folder in `zig-out/bench/`, with the conditions of the run.

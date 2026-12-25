@@ -1,0 +1,46 @@
+---
+title: Verify the output
+description: How zlama checks that it calculates the same as llama.cpp.
+icon: circle-check
+---
+
+`zlama verify` compares zlama with recorded output of llama.cpp, token by token. It is for people who change zlama, or who want to check a model that is not [on the list](/models#what-has-been-checked).
+
+```bash
+zlama verify -m model.gguf --reference tests/reference/model.jsonl
+```
+
+It prints a line for each prompt and a summary, and exits with 1 if there is a mismatch. The reference files are large, so they are not in the repository. [The guide in `tests/reference`](https://github.com/dbrrt/zlama/tree/main/tests/reference) says how to make one.
+
+## The rules
+
+1. The SHA-256 of the model must be the one in the reference.
+2. The prompt must be split into the same tokens.
+3. zlama reads the prompt, and is then given the tokens llama.cpp wrote, one at a time. At each position, its best token is compared with the token of llama.cpp.
+4. A different token is a near-tie if llama.cpp's own runs came about as close to choosing it. Otherwise it is a mismatch.
+5. The scores must be close on average too. This finds a small error that affects every score, even when no choice changes.
+
+llama.cpp does not agree with itself exactly when it calculates the same thing in another way. The limits in rules 4 and 5 come from how much those runs differ.
+
+## The reference file
+
+It is a JSON Lines file, written by the tools in `tools/reference/`. Do not edit it by hand. The first line describes the model and the limits:
+
+```json
+{"format": 1, "llama_cpp_commit": "7b923e60af99239b876f33c192b736623ab573cf",
+ "model_name": "Qwen3 4B Instruct 2507", "model_sha256": "…", "top_k": 16,
+ "near_tie_tolerance": 0.0, "score_difference_limit": 0.0}
+```
+
+Each other line is a prompt:
+
+```json
+{"id": "en-short-01", "text": "…", "parse_special": false, "prompt_tokens": [0],
+ "output_tokens": [0], "top": [[[0, 0.0]]], "gaps": [[0.0]]}
+```
+
+| Field | What it holds |
+| --- | --- |
+| `output_tokens` | The tokens llama.cpp wrote, always taking the best one |
+| `top[i]` | The best tokens at position `i` as `[token, score]`, highest first. Scores are before any normalisation |
+| `gaps[i][k]` | The smallest distance between llama.cpp's choice and candidate `k` in any of its equivalent runs |

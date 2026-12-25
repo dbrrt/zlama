@@ -1,0 +1,57 @@
+---
+title: Quickstart
+description: Download a model and ask it a question.
+icon: rocket
+---
+
+You need a [build of zlama](/install) and about 3 GB of free memory.
+
+<Steps>
+  <Step title="Download a model">
+    Ministral 3 3B is a 2.1 GB file.
+
+    ```bash
+    curl -LO https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512-GGUF/resolve/main/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf
+    ```
+  </Step>
+  <Step title="Ask a question">
+    ```bash
+    zlama generate -m Ministral-3-3B-Instruct-2512-Q4_K_M.gguf --chat -p "Why is the sky blue?"
+    ```
+
+    On a Mac, add `--backend mlx`.
+  </Step>
+  <Step title="Read the statistics">
+    After the answer, zlama says why it stopped and how fast it was:
+
+    ```text
+    stopped: end
+    prompt: 14 tokens in 0.13 s (111.51 tokens/s)
+    generated: 66 tokens in 3.27 s (19.86 tokens/s)
+    ```
+  </Step>
+</Steps>
+
+## With or without `--chat`
+
+`--chat` sends your prompt as a message, in the format the model was trained on. Use it for questions and instructions.
+
+Without it, the model continues your text as it is. Special tokens in the text, such as `[INST]`, are then recognised, so you can write a chat format by hand.
+
+## Use it in a script
+
+The answer goes to standard output, and everything else goes to standard error. `-f -` reads the prompt from standard input:
+
+```bash
+git diff | zlama generate -m model.gguf --chat --system "Write a commit message for this diff." -f - 2>/dev/null
+```
+
+The [exit code](/cli#exit-codes) says what went wrong.
+
+## Vary the answers
+
+By default zlama always takes the best token, so the same prompt gives the same answer. Raise the temperature to vary it, and set a seed to repeat a result:
+
+```bash
+zlama generate -m model.gguf --chat -p "Name a llama" --temperature 0.8 --seed 7
+```

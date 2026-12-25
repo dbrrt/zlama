@@ -1,0 +1,125 @@
+---
+title: Command line
+description: Every command, option and exit code.
+icon: square-terminal
+---
+
+```text
+zlama generate -m <file> (-p <text> | -f <file>) [options]
+zlama chat     -m <file> [options]
+zlama serve    -m <file> [options]
+zlama score    -m <file> -f <file> [options]
+zlama bench    -m <file> [options]
+zlama verify   -m <file> --reference <file> [options]
+zlama --help | --version
+```
+
+Text and reports go to standard output. Messages, statistics and errors go to standard error.
+
+## All commands
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `-m, --model <file>` | required | The GGUF file |
+| `-t, --threads <n>` | from your cores | Threads for writing, and for prompts unless `-tb` is set |
+| `-tb, --threads-batch <n>` | from your cores | Threads for reading the prompt |
+| `--cache-type <f16\|q8_0>` | `f16` | How the context is stored. `q8_0` needs about half the memory and is less exact. Processor only |
+| `--backend <cpu\|mlx>` | `cpu` | What does the calculations. `mlx` needs a [build with MLX](/mac) |
+| `--mlx-precision <f16\|f32>` | `f16` | The type of the numbers between the weights, with `--backend mlx` |
+| `--scalar` | off | Uses only the slow reference calculations, to look for errors |
+
+## generate
+
+Writes one answer.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `-p, --prompt <text>` | | The prompt |
+| `-f, --file <file>` | | Reads the prompt from a file, or from standard input with `-` |
+| `--chat` | off | Sends the prompt as a chat message |
+| `--system <text>` | none | Adds a system message. Needs `--chat` |
+| `-n, --max-tokens <n>` | until the context is full | Stops after this many tokens |
+| `-c, --context <n>` | 4096, or the model's limit if lower | Tokens that the prompt and the answer can use together |
+| `--stop <text>` | none | Ends the answer before this text |
+| `--session <file>` | none | Keeps the processed context in this file. Processor only |
+
+Give either `-p` or `-f`, not both.
+
+### Sampling
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--temperature <t>` | 0 | Varies the answers, from 0 to 10. 0 always takes the best token |
+| `--top-k <n>` | 40 | Draws only from this many of the best tokens. 0 means all |
+| `--top-p <p>` | 0.95 | Draws only from the best tokens that reach this probability |
+| `--min-p <p>` | 0.05 | Leaves out tokens below this part of the best probability |
+| `--seed <n>` | random | The same seed gives the same text on the processor |
+
+The filters apply in this order: top-k, top-p, min-p.
+
+### Proposed tokens
+
+[Make it faster](/speed) explains these.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--lookup-tokens <n>` | 8, up to 32 while all are right; 7 with MLX | The most tokens to propose from a repeat in the text. 0 turns this off |
+| `--draft-model <file>` | none | A smaller model with the same vocabulary that proposes tokens |
+| `--draft-tokens <n>` | 4 | The most tokens it proposes at once, up to 32 |
+| `--draft-min-probability <percent>` | 60 | It stops proposing below this probability |
+
+## chat
+
+Holds a [conversation in the terminal](/chat). It takes the options of `generate`, except `-p`, `-f` and `--chat`.
+
+## serve
+
+Starts a [server for chat apps](/server). It takes the options of `generate`, except `-p`, `-f`, `--chat`, `--system` and `--session`. The sampling options are the defaults for requests.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--host <address>` | `127.0.0.1` | The IP address to listen on. There is no password |
+| `--port <n>` | `8080` | The port. 0 takes a free one and prints it |
+| `--slots <n>` | 1 | Conversations that stay in memory |
+
+## score
+
+Prints how well a model predicts a text, as the mean negative log-likelihood and the perplexity. Use it to compare formats of one model. Lower is better. It runs on the processor only.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `-f, --file <file>` | required | The text, or standard input with `-` |
+
+## bench
+
+Measures reading and writing speed. It does not use proposed tokens.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--prompt-tokens <n>` | 512 | Length of the prompt. 0 skips this test |
+| `--gen-tokens <n>` | 128 | Tokens to write. 0 skips this test |
+| `-r, --repetitions <n>` | 5 | Timed repetitions |
+| `--depth <n>` | 0 | Tokens that are already in the context |
+| `--json` | off | Prints one JSON object, with the commit, the processor and every repetition |
+
+## verify
+
+[Compares the output with llama.cpp](/verify).
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--reference <file>` | required | Reference data for this model |
+| `--only <id,id,...>` | all prompts | Checks only these prompts |
+
+## Exit codes
+
+| Code | Meaning |
+| ---: | --- |
+| 0 | Success |
+| 1 | `verify` found a mismatch |
+| 2 | Wrong use of the command line |
+| 3 | The model file is malformed or not supported |
+| 4 | Not enough memory, or the prompt does not fit in the context |
+| 5 | Another failure, such as a file that cannot be read |
+| 77 | `verify` was skipped because the model file is missing |
+| 130 | You interrupted it |

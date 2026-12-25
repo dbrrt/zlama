@@ -1,0 +1,36 @@
+---
+title: Run on a Mac
+description: Use the GPU of a Mac with Apple Silicon, through MLX.
+icon: laptop
+---
+
+Build with mlx-c, and add `--backend mlx` to a command:
+
+```bash
+brew install mlx-c
+zig build -Doptimize=ReleaseFast -Dmlx=/opt/homebrew
+./zig-out/bin/zlama chat -m model.gguf --backend mlx
+```
+
+zlama needs Zig 0.16.0. If Homebrew has a newer one, take it from [ziglang.org](https://ziglang.org/download/).
+
+Without `--backend mlx`, zlama runs on the processor of the Mac. That works, but without the fast calculations it has for x86-64.
+
+## What is different
+
+| | With `--backend mlx` |
+| --- | --- |
+| `--threads`, `--threads-batch`, `--scalar`, `--cache-type` | Refused, because they have no effect |
+| `--session` and `score` | Not available |
+| `--mlx-precision <f16\|f32>` | Sets the type of the numbers between the weights. `f16` is the default |
+| Proposed tokens | Can change a token where two are almost equally good |
+
+The weights and the context must fit in the memory that Metal recommends for the GPU. zlama checks this first and gives you both sizes if they do not.
+
+## If MLX is missing
+
+```text
+error: this program was built without MLX; build it with -Dmlx=<prefix of mlx-c>
+```
+
+Build again with `-Dmlx`. The prefix is the output of `brew --prefix`.

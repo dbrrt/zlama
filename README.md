@@ -77,7 +77,7 @@ Have a conversation in the terminal, and continue it the next time:
 zlama chat -m Ministral-3-3B-Instruct-2512-Q4_K_M.gguf --session talk.zlama
 ```
 
-Serve chat apps at `http://127.0.0.1:8080/v1` ([what it supports](specs/009-server/contract.md)):
+Serve chat apps at `http://127.0.0.1:8080/v1` ([what it supports](docs/server.mdx)):
 
 ```bash
 zlama serve -m Ministral-3-3B-Instruct-2512-Q4_K_M.gguf
@@ -95,7 +95,7 @@ Measure the speed on your machine:
 zlama bench -m Ministral-3-3B-Instruct-2512-Q4_K_M.gguf
 ```
 
-These are the options of `generate` that you are most likely to need. The [command line reference](specs/001-qwen3-cpu-inference/contracts/cli.md) has them all.
+These are the options of `generate` that you are most likely to need. The [command line reference](docs/cli.mdx) has them all.
 
 | Name | What it does |
 | --- | --- |
@@ -126,14 +126,14 @@ Run these in a checkout.
 
 Each cell is tokens per second for reading a prompt of 512 tokens or writing 128 tokens, and higher is better. Other programs were running, so read these as a guide and not as a ranking.
 
-Intel Core Ultra 7 165H, on the CPU ([method](specs/001-qwen3-cpu-inference/benchmarks.md)):
+Intel Core Ultra 7 165H, on the CPU ([method](docs/benchmarks.mdx#linux-on-the-processor)):
 
 | Library | Ministral 3 3B, prompt | Ministral 3 3B, writing | Qwen3 4B, prompt | Qwen3 4B, writing |
 | --- | ---: | ---: | ---: | ---: |
 | zlama f90c52f | 186 | 24.7 | 129 | 20.5 |
 | llama.cpp v1.2.0 | 133 | 19.3 | 103 | 13.4 |
 
-Mac mini M4 Pro, on the GPU ([method](specs/006-mlx-backend/spec.md#success-criteria)):
+Mac mini M4 Pro, on the GPU ([method](docs/benchmarks.mdx#mac-on-the-gpu)):
 
 | Library | Ministral 3 3B, prompt | Ministral 3 3B, writing | Qwen3 4B, prompt | Qwen3 4B, writing |
 | --- | ---: | ---: | ---: | ---: |

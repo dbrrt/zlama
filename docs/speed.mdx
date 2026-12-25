@@ -1,0 +1,73 @@
+---
+title: Make it faster
+description: Repeats, draft models, threads and long contexts.
+icon: gauge
+---
+
+Measure first, so that you can tell what a change does on your machine:
+
+```bash
+zlama bench -m model.gguf
+```
+
+Close other programs before you do. Each step waits for the slowest thread, so a busy machine slows zlama down more than you might expect.
+
+## Text that repeats itself
+
+When you ask for an edit, most of the answer is already in your prompt. zlama notices the repeat, proposes the next tokens from it, and checks several at once. This is on by default.
+
+Renaming a variable in a 16-line Python file, on an Intel Core Ultra 7 165H with Ministral 3 3B:
+
+| | Writing speed |
+| --- | ---: |
+| `--lookup-tokens 0` (off) | 23.0 tokens/s |
+| Default | 43.8 tokens/s |
+
+This was one run each, on 2026-12-25. Both wrote the same text, and the statistics show what was used:
+
+```text
+repeats: 54 of 82 proposed tokens accepted
+```
+
+Text without repeats gains nothing.
+
+## A small model that helps a large one
+
+A draft model proposes tokens, and the large model checks them together. Both must have the same vocabulary, so take them from the same family:
+
+```bash
+zlama generate -m Ministral-3-14B-Instruct-2512-Q4_K_M.gguf \
+  --draft-model Ministral-3-3B-Instruct-2512-Q4_K_M.gguf \
+  --chat -p "Write a haiku"
+```
+
+Both models must fit in memory. How much you gain depends on how often the small model is right. zlama prints that after the answer.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--draft-tokens <n>` | 4 | The most tokens to propose at once |
+| `--draft-min-probability <percent>` | 60 | Stops proposing when the draft model is less sure than this |
+
+<Note>
+  On the processor, proposed tokens change only the speed and never the text. With `--backend mlx`, another token can be chosen where two are almost equally good.
+</Note>
+
+## Long contexts
+
+`--cache-type q8_0` stores the context in about half the memory. With 8,000 tokens in the context, it also wrote faster in our [measurements](/benchmarks#long-contexts). It rounds more, so scores change slightly.
+
+```bash
+zlama chat -m model.gguf --context 32768 --cache-type q8_0
+```
+
+It works on the processor only.
+
+## Threads
+
+zlama chooses the number of threads from the kinds of cores you have. Writing uses fewer threads than reading a prompt, because each token would wait for the slowest core. To try others:
+
+```bash
+zlama bench -m model.gguf -t 8 -tb 14
+```
+
+`-t` is for writing and `-tb` is for reading the prompt.

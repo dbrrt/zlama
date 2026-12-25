@@ -1,0 +1,51 @@
+---
+title: Chat in the terminal
+description: Hold a conversation, save it, and continue it later.
+icon: message-circle
+---
+
+```bash
+zlama chat -m Ministral-3-3B-Instruct-2512-Q4_K_M.gguf
+```
+
+Each line you type is a question. zlama only reads what is new in each turn, so long conversations stay quick to answer:
+
+```text
+> Name one ocean.
+One of the oceans is the **Pacific Ocean**.
+[end, 7 new and 0 known tokens read in 0.10 s, 11 written at 20.0 tokens/s]
+
+> And another?
+Another ocean is the **Atlantic Ocean**.
+[end, 6 new and 18 known tokens read in 0.07 s, 8 written at 16.9 tokens/s]
+```
+
+| Type | What happens |
+| --- | --- |
+| `/clear` | Begins a new conversation |
+| `/exit` or Ctrl-D | Ends the program |
+| Ctrl-C | Stops the answer |
+
+## Give instructions
+
+```bash
+zlama chat -m model.gguf --system "Answer in one sentence."
+```
+
+## Save a conversation
+
+`--session` saves the conversation when you leave, and continues it the next time:
+
+```bash
+zlama chat -m model.gguf --session talk.zlama
+```
+
+The file holds your conversation as well as the model's memory of it, so only your user can read it. Continue it with the same model and `--cache-type`, and a `--context` that is large enough for it. zlama refuses a file that is damaged or belongs to another model, and does not overwrite it.
+
+`generate` takes `--session` too. There it saves reading the same beginning of a prompt twice, such as a long document you ask several questions about.
+
+<Note>Sessions work on the processor only, not with `--backend mlx`.</Note>
+
+## When the context is full
+
+The context holds 4,096 tokens unless you set `--context`. When it is almost full, `chat` forgets the oldest questions and tells you. The system message stays.

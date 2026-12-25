@@ -1,0 +1,74 @@
+---
+title: Serve chat apps
+description: Run a local server with a part of the OpenAI chat API.
+icon: server
+---
+
+```bash
+zlama serve -m Ministral-3-3B-Instruct-2512-Q4_K_M.gguf
+```
+
+Point a chat app at `http://127.0.0.1:8080/v1`. If the app insists on an API key, enter any text.
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages": [{"role": "user", "content": "Name three primary colours."}], "max_tokens": 60}'
+```
+
+<Warning>
+  The server has no password and no HTTPS. It listens on 127.0.0.1, so only your machine can reach it. With `--host 0.0.0.0`, everyone on your network can use it.
+</Warning>
+
+## Options
+
+`serve` takes the options of [`generate`](/cli#generate) for the model, the context, sampling and speed, and these:
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--host <address>` | `127.0.0.1` | The IP address to listen on |
+| `--port <n>` | `8080` | The port. 0 takes a free one and prints it |
+| `--slots <n>` | `1` | Conversations that stay in memory. Each needs its own context |
+
+Requests are answered one after the other. With one slot, switching between two conversations means that zlama reads the other one again. With `--slots 2`, both stay in memory.
+
+## Addresses
+
+| Address | Answer |
+| --- | --- |
+| `GET /health` | `{"status":"ok"}`, also while an answer is being written |
+| `GET /v1/models` | The loaded model, named after its file |
+| `POST /v1/chat/completions` | An answer, whole or streamed |
+
+## Fields of a request
+
+| Field | What it does |
+| --- | --- |
+| `messages` | Required. The roles are `system`, `developer` (the same as `system`), `user` and `assistant`. `content` is a text or a list of text parts. The last message must not be from the assistant |
+| `stream` | Sends the answer in parts, as server-sent events that end with `[DONE]` |
+| `stream_options.include_usage` | Adds the token counts to a streamed answer |
+| `max_tokens`, `max_completion_tokens` | Token limit. Without one, the context is the limit |
+| `stop` | A text, or up to 4 texts, that end the answer and are left out of it |
+| `temperature`, `top_p`, `top_k`, `min_p`, `seed` | As the options of `generate`, which set the defaults |
+
+`tools`, `functions`, `logprobs`, `audio`, images, a `response_format` other than text, and `n` above 1 are refused. Other fields, such as `model`, are ignored.
+
+In the answer, `usage.prompt_tokens_details.cached_tokens` is the part of the prompt that zlama did not have to read again. `finish_reason` is `stop` at the end of the answer or at a stop text, and `length` at the token limit or when the context is full.
+
+## Errors
+
+The body is `{"error":{"message":"…","type":"…"}}`.
+
+| Status | Reason |
+| ---: | --- |
+| 400 | A field is wrong or not supported, or the messages do not fit in the context |
+| 404, 405 | Another address or method |
+| 413 | The request is larger than 16 MiB |
+| 415 | The `Content-Type` is not `application/json`. This keeps other web sites from using the server |
+| 500 | The calculation failed, or there is not enough memory |
+
+The server closes each connection after one response, and turns new ones away when 64 are open.
+
+## When a client leaves
+
+A streamed answer stops when its client leaves. An answer that is not streamed is written to its end first, so prefer `stream` for apps that people cancel.

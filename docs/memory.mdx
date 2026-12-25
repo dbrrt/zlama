@@ -1,0 +1,28 @@
+---
+title: Memory
+description: What zlama reserves, and what to do when a model does not fit.
+icon: memory-stick
+---
+
+zlama reserves all its memory before it writes the first token. If the model does not fit, it says so and stops, rather than running out halfway through an answer.
+
+With a context of 512 tokens, the peak on Linux was 2.35 GiB for Ministral 3 3B and 2.67 GiB for Qwen3 4B, both in Q4_K_M.
+
+## When it does not fit
+
+The message gives the size that is needed and the size that is available. In this order, try:
+
+1. A smaller `--context`. It is 4,096 tokens by default, or less if the model's limit is lower.
+2. `--cache-type q8_0`, which halves the memory for the context.
+3. A smaller file, such as Q4_K_M instead of Q8_0.
+4. Fewer `--slots`, if you use `serve`. Each has its own context.
+
+A draft model needs memory of its own, for its weights and for its context.
+
+## A long context
+
+```bash
+zlama generate -m model.gguf --context 32768 -f report.txt --chat
+```
+
+The prompt and the answer share the context. A prompt that is too long is refused, and the message has its length in tokens.
