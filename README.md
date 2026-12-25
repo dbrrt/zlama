@@ -137,8 +137,8 @@ Mac mini M4 Pro, on the GPU ([method](specs/006-mlx-backend/spec.md#success-crit
 
 | Library | Ministral 3 3B, prompt | Ministral 3 3B, writing | Qwen3 4B, prompt | Qwen3 4B, writing |
 | --- | ---: | ---: | ---: | ---: |
-| zlama a3f5a2e | 800 | 92.9 | 670 | 76.3 |
-| llama.cpp v1.2.0 | 789 | 90.2 | 647 | 77.1 |
+| zlama eadf37a | 805 | 90.2 | 622 | 74.3 |
+| llama.cpp v1.2.0 | 792 | 88.5 | 608 | 73.1 |
 
 ## License
 
