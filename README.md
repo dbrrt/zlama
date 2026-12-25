@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.svg" alt="" width="96" height="96" /></p>
+
 <h1 align="center">zlama</h1>
 
 <p align="center">
