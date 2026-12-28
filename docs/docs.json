@@ -1,5 +1,5 @@
 {
-  "$schema": "https://mintlify.com/docs.json",
+  "$schema": "https://dbrrt.github.io/openmint/docs.json",
   "name": "zlama",
   "description": "Fast local text generation for Qwen3 and Ministral 3, written in Zig.",
   "theme": "aspen",
